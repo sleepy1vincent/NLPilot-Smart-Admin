@@ -26,16 +26,23 @@
     GET    /api/conversations/<id>    → data: {id, last_update, messages:[{id, role, content, at}]}
     DELETE /api/conversations/<id>    → data: {affected: N}
 
+POST /api/chat/cancel
+======================
+     {request_id} → data:{cancelled: bool}
+     前端点「停止」时调用；执行线程在下一个检查点收尾，已执行的步骤保留
+
 POST /api/chat/confirm
 ======================
     成功 → data: {affected: N}，message: "已删除：X" / "已更改X价格为Y"
     失败 → HTTP 400/404/409，data: null，message: 原因
            （删除影响 0 行 → 409；价格本来就是该值 → 200 但 affected=0）
 """
+import uuid
+
 from flask import Blueprint, request
 
 from config import Config
-from services import agent_service, rag_services
+from services import agent_service, rag_services, cancel_service
 from response import success, error
 from dao import product_dao, conversation_dao
 
@@ -56,10 +63,15 @@ def chat():
         return error("conversation_id 不合法", code=400)
     #获取历史
     history = conversation_dao.history(conv_id, turns=6)
-    if Config.CHAT_LOOP:
-        payload = agent_service.run_loop(msg, history)
-    else:
-        payload = agent_service.run_once(msg, history)
+    request_id = (body.get("request_id") or "").strip() or uuid.uuid4().hex
+    cancel_ev = cancel_service.begin(request_id)
+    try:
+        if Config.CHAT_LOOP:
+            payload = agent_service.run_loop(msg, history, cancel=cancel_ev)
+        else:
+            payload = agent_service.run_once(msg, history, cancel=cancel_ev)
+    finally:
+        cancel_service.finish(request_id)
     #读取模型回复
     shown = payload.get("reply") or payload["result"].get("message") or ""
     #如果没有回复则加上默认值
@@ -75,7 +87,19 @@ def chat():
         print(f"[会话] 记录失败 conv={conv_id}: {e}")
 
     payload["conversation_id"] = conv_id
+    payload["request_id"] = request_id
     return success(data=payload, message=shown or "（无回复）")
+
+
+@bp.route("/chat/cancel", methods=["POST"])
+def cancel_chat():
+    """停止正在跑的这一轮（前端带同一个 request_id）。"""
+    body = request.get_json(silent=True) or {}
+    rid = (body.get("request_id") or "").strip()
+    if not rid:
+        return error("request_id 不能为空", code=400)
+    hit = cancel_service.cancel(rid)
+    return success(data={"cancelled": hit}, message="已停止" if hit else "这轮已经结束")
 
 
 @bp.route("/conversations", methods=["GET"])

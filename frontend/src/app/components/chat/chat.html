@@ -3,7 +3,7 @@
   <header class="topbar">
     <div class="brand">
       NLPilot
-      <span class="sub">商品管理 · LLM 代理</span>
+      <span class="sub">商品控制台 · LLM 代理</span>
     </div>
 
     <nav class="tabs">
@@ -13,6 +13,9 @@
     </nav>
 
     <div class="status">
+      @if (loading) {
+        <button class="stop" (click)="stop()" title="停止本轮（已执行的步骤保留）">停止</button>
+      }
       <span class="clock">{{ now }}</span>
       <span class="pill" [class.busy]="loading">{{ loading ? 'LLM 运行中' : 'LLM 空闲' }}</span>
     </div>
@@ -35,74 +38,122 @@
   }
 
   <main class="body">
-    <!-- 左：对话（只有"话"） -->
-    <section class="chat-col">
-      <div class="messages" #scroller>
-        @if (!messages.length) {
-          <div class="welcome">
-            <div class="welcome-title">我能帮你管商品</div>
-            <div class="welcome-sub">一句话下达指令，右侧会记录我做的每一步</div>
-            <div class="chips">
-              <button class="chip" (click)="quick('查一下 iPhone15 的库存')">查一下 iPhone15 的库存</button>
-              <button class="chip" (click)="quick('哪个该打折')">哪个该打折</button>
-              <button class="chip" (click)="quick('500 以内送女朋友什么好')">500 以内送女朋友什么好</button>
-              <button class="chip" (click)="quick('卖了 2 个 AirPodsPro')">卖了 2 个 AirPodsPro</button>
-            </div>
-          </div>
-        }
-
-        @for (m of messages; track $index) {
-          <div class="row" [class.user]="m.role === 'user'">
-            <div class="bubble"
-                 [class.user]="m.role === 'user'"
-                 [class.system]="m.system"
-                 [class.summary]="m.summary">{{ m.content }}</div>
-          </div>
-        }
-
-        @if (loading) {
-          <div class="row">
-            <div class="bubble typing"><span></span><span></span><span></span></div>
-          </div>
-        }
+    <!-- ================= 左：业务控制台 ================= -->
+    <section class="console">
+      <div class="stats">
+        <div class="stat">
+          <span class="k">商品总数</span>
+          <span class="v">{{ stats.total }}</span>
+        </div>
+        <div class="stat">
+          <span class="k">总库存</span>
+          <span class="v">{{ stats.stock }}</span>
+        </div>
+        <div class="stat alert">
+          <span class="k">低库存 · &lt; 10</span>
+          <span class="v">{{ stats.low }}</span>
+        </div>
+        <div class="stat">
+          <span class="k">品类</span>
+          <span class="v">{{ stats.categories }}</span>
+        </div>
       </div>
 
-      <div class="composer">
-        <textarea [(ngModel)]="userInput" (keydown)="onKey($event)"
-                  placeholder="例如：哪个该打折 / 查一下 iPhone15 的库存（Enter 发送）"
-                  rows="1" [disabled]="loading"></textarea>
-        <button (click)="send()" [disabled]="loading || !userInput.trim()">
-          {{ loading ? '…' : '发送' }}
-        </button>
+      <div class="panel growth">
+        <div class="panel-head">
+          <h3>商品与库存</h3>
+          <span class="hint">AI 动过的行会高亮 5 秒</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>商品</th>
+                <th>品类</th>
+                <th class="num">价格</th>
+                <th class="num">库存</th>
+                <th>更新</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (p of products; track p.id) {
+                <tr [class.hot]="isHot(p.name)">
+                  <td class="nm">{{ p.name }}</td>
+                  <td class="muted">{{ p.category || '—' }}</td>
+                  <td class="num">{{ p.price }}</td>
+                  <td class="num" [class.low]="p.stock < 10">{{ p.stock }}</td>
+                  <td class="muted">{{ p.last_update }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+          @if (!products.length) {
+            <div class="empty">还没有商品数据</div>
+          }
+        </div>
       </div>
     </section>
 
-    <!-- 右：AI 日志 -->
-    <aside class="log-col">
-      <div class="log-head">
-        <span>LLM 日志</span>
-        <span class="log-count">{{ logs.length }} 条</span>
-      </div>
-      <div class="log-body">
-        @for (l of logs; track $index) {
-          <div class="log-line" [class.warn]="l.level === 'WARN'" [class.err]="l.level === 'ERROR'">
-            <span class="lv">{{ l.level }}</span>
-            <span class="ts">{{ l.time }}</span>
-            <span class="tx">{{ l.text }}</span>
-            @if (l.detail) {
-              <button class="more" (click)="toggleDetail($index)" title="展开原始数据">
-                {{ expanded.has($index) ? '收起' : '数据' }}
-              </button>
-            }
-            @if (l.detail && expanded.has($index)) {
-              <pre class="detail">{{ l.detail }}</pre>
-            }
-          </div>
-        }
-        @if (!logs.length) {
-          <div class="log-empty">暂无动作。发一条指令后，这里会显示我调用了什么、返回了什么。</div>
-        }
-      </div>
+    <!-- ================= 右：对话 + 实际操作 ================= -->
+    <aside class="side">
+      <section class="pane chat-pane">
+        <div class="pane-head">
+          <h3>对话</h3>
+          <span class="hint">只保留对话内容</span>
+        </div>
+
+        <div class="chat-scroll" #scroller>
+          @for (m of messages; track $index) {
+            <div class="msg" [class.user]="m.role === 'user'" [class.system]="m.system" [class.summary]="m.summary">
+              <div class="who">{{ m.role === 'user' ? '我' : '模型' }}</div>
+              <div class="bubble">{{ m.content }}</div>
+            </div>
+          }
+          @if (!messages.length) {
+            <div class="empty">发一条指令试试：「看看库存最少的商品」</div>
+          }
+          @if (loading) {
+            <div class="typing">模型思考中…</div>
+          }
+        </div>
+
+        <div class="composer">
+          <input
+            [(ngModel)]="userInput"
+            (keyup.enter)="send()"
+            placeholder="输入指令，Enter 发送"
+            [disabled]="loading"
+          />
+          <button (click)="send()" [disabled]="loading || !userInput.trim()">发送</button>
+        </div>
+      </section>
+
+      <section class="pane ops-pane">
+        <div class="pane-head">
+          <h3>实际操作</h3>
+          <span class="hint">工具 · 参数 · 结果</span>
+        </div>
+        <div class="log-body">
+          @for (l of logs; track $index) {
+            <div class="log-line" [class.warn]="l.level === 'WARN'" [class.err]="l.level === 'ERROR'">
+              <span class="lv">{{ l.level }}</span>
+              <span class="ts">{{ l.time }}</span>
+              <span class="tx">{{ l.text }}</span>
+              @if (l.detail) {
+                <button class="more" (click)="toggleDetail($index)" title="展开原始数据">
+                  {{ expanded.has($index) ? '收起' : '数据' }}
+                </button>
+              }
+              @if (l.detail && expanded.has($index)) {
+                <pre class="detail">{{ l.detail }}</pre>
+              }
+            </div>
+          }
+          @if (!logs.length) {
+            <div class="log-empty">暂无动作。发一条指令后，这里会显示调用了什么、返回了什么。</div>
+          }
+        </div>
+      </section>
     </aside>
   </main>
 </div>

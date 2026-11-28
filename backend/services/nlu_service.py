@@ -1,4 +1,4 @@
-"""意图识别层：让模型做一次决策，并把它翻译成**一个固定结构**。
+"""意图识别层：让模型做一次决策，并把它翻译成一个固定结构。
 
 返回协议（recognize）
 =====================
@@ -145,7 +145,7 @@ def _resp(kind: str, tool=None, args=None, message="", ok=True, recovered=False)
 
 #核心做决策函数
 def recognize(user_input, history: list = None, max_retries: int = 3,
-              retry_text: bool = False) -> dict:
+              retry_text: bool = False, cancel=None) -> dict:
     """让模型做一次决策。
     参数
       user_input : 字符串（内部拼 messages）或已拼好的 messages 列表（多步循环用）
@@ -170,6 +170,8 @@ def recognize(user_input, history: list = None, max_retries: int = 3,
 
     for attempt in range(max_retries):
         # 第 2 次起给用户那句话补个提示，绕开"空响应"的解析问题
+        if cancel is not None and cancel.is_set():
+            return _resp("error", message="已停止本次操作。", ok=False)
         messages = base if attempt == 0 else _nudged(base)
         try:
             resp = ollama.chat(
@@ -178,6 +180,8 @@ def recognize(user_input, history: list = None, max_retries: int = 3,
                 tools=TOOLS_FOR_AI,
                 options={"temperature": 0, "seed": 42 + attempt},
             )
+            if cancel is not None and cancel.is_set():
+                return _resp("error", message="已停止本次操作。", ok=False)
             msg = resp["message"]
             tool_calls = msg.get("tool_calls") or []
             #防止幻觉

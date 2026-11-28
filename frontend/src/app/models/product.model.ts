@@ -4,6 +4,9 @@ export interface Product {
   price: string;
   stock: number;
   last_update: string;
+  category?: string | null;
+  tags?: string | null;
+  description?: string | null;
 }
 export interface ApiResponse<T> {
   code: number;

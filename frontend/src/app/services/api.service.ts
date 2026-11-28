@@ -5,7 +5,7 @@ import { Product, ApiResponse, ProductCreate, ProductUpdate } from '../models/pr
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
-  private base = 'http://localhost:5001/api';
+  private base = '/api';
 
   constructor(private http: HttpClient) {}
 
@@ -32,11 +32,17 @@ export class ApiService {
 
   // ---------------- 对话 ----------------
   /** conversationId 省略时后端会新建会话，返回值里带 conversation_id */
-  chat(message: string, conversationId?: number | null): Observable<any> {
+  chat(message: string, conversationId?: number | null, requestId?: string): Observable<any> {
     return this.http.post<any>(`${this.base}/chat`, {
       message,
       conversation_id: conversationId ?? null,
+      request_id: requestId ?? null,
     });
+  }
+
+  /** 让后端停止正在跑的这一轮 */
+  cancelChat(requestId: string): Observable<any> {
+    return this.http.post<any>(`${this.base}/chat/cancel`, { request_id: requestId });
   }
   confirm(action: string, target: string, data: any, conversationId: number | null = null): Observable<any> {
     return this.http.post<any>(`${this.base}/chat/confirm`,

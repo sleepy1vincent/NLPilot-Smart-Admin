@@ -696,8 +696,8 @@ python run.py      # 或 Windows 双击 启动.bat
 > 改过前端代码就必须重新 `npm run build`，`dist` 是产物不会自动更新。
 > `index.html` **不能双击打开**（ES Module 在 `file://` 下被 CORS 阻断），必须走 HTTP。
 
-> 前端请求地址写死在 `frontend/src/app/services/api.service.ts` 的 `private base`，
-> 改了后端端口要同步改这里。
+> 前端请求走相对路径 `/api`（见 `frontend/src/app/services/api.service.ts` 的 `private base`），
+> 换端口、换机器都不用改。
 
 ### 6. 在 PyCharm 中打开（可选）
 
@@ -799,7 +799,8 @@ NLPilot - Smart Admin/
 | POST | `/api/sales` | 记录销售 `{name, quantity, unit_price?}` |
 | GET | `/api/sales/summary?name=&days=` | 销量汇总 |
 | GET | `/api/purchases?name=&days=` | 查询进货记录 |
-| POST | `/api/chat` | 自然语言入口 `{message, history}` |
+| POST | `/api/chat` | 自然语言入口 `{message, history, request_id}` |
+| POST | `/api/chat/cancel` | 停止本轮 `{request_id}`（前端点「停止」时调用） |
 | POST | `/api/chat/confirm` | 二次确认 `{action, target, data}` |
 
 **响应格式**（HTTP 状态码与 `code` 字段一致）：

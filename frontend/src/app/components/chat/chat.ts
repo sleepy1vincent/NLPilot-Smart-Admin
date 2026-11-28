@@ -2,7 +2,9 @@ import {
   Component, ChangeDetectorRef, ElementRef, OnDestroy, OnInit, ViewChild, inject,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { ApiService } from '../../services/api.service';
+import { Product } from '../../models/product.model';
 
 /** 对话区只放"话"：用户输入 + AI 的回复 / 模板话术 */
 interface ChatMessage {
@@ -46,6 +48,16 @@ export class Chat implements OnInit, OnDestroy {
   loading = false;
   now = '';
   showConvs = false;
+
+  // 左侧控制台
+  products: Product[] = [];
+  stats = { total: 0, stock: 0, low: 0, categories: 0 };
+  private hot = new Set<string>();
+  private hotTimer: any;
+
+  // 本轮请求：用于「停止」
+  private chatSub?: Subscription;
+  private reqId = '';
   expanded = new Set<number>();
 
   @ViewChild('scroller') scroller?: ElementRef<HTMLElement>;
@@ -56,12 +68,14 @@ export class Chat implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.refreshConversations();
+    this.loadProducts();
     this._tick();
     this.timer = setInterval(() => this._tick(), 1000);
   }
 
   ngOnDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.hotTimer) clearTimeout(this.hotTimer);
   }
 
   private _tick(): void {
@@ -70,6 +84,46 @@ export class Chat implements OnInit, OnDestroy {
     this.now = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
              + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     this.cdr.detectChanges();
+  }
+
+  // ---------------------------------------------------------------- 控制台
+
+  loadProducts(): void {
+    this.api.getProducts().subscribe({
+      next: (res) => {
+        this.products = (res?.data ?? []) as Product[];
+        this._recalcStats();
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.products = [];
+        this._recalcStats();
+      },
+    });
+  }
+
+  private _recalcStats(): void {
+    const ps = this.products;
+    const cats = new Set(ps.map((p) => p.category).filter((c) => !!c));
+    this.stats = {
+      total: ps.length,
+      stock: ps.reduce((s, p) => s + (Number(p.stock) || 0), 0),
+      low: ps.filter((p) => (Number(p.stock) || 0) < 10).length,
+      categories: cats.size,
+    };
+  }
+
+  private _markHot(names: string[]): void {
+    for (const n of names) this.hot.add(String(n).replace(/\s/g, ''));
+    if (this.hotTimer) clearTimeout(this.hotTimer);
+    this.hotTimer = setTimeout(() => {
+      this.hot.clear();
+      this.cdr.detectChanges();
+    }, 5000);
+  }
+
+  isHot(name: string): boolean {
+    return this.hot.has(String(name ?? '').replace(/\s/g, ''));
   }
 
   // ---------------------------------------------------------------- 会话
@@ -148,10 +202,24 @@ export class Chat implements OnInit, OnDestroy {
     this._scrollToEnd();
     this._log('INFO', `收到指令：${text}`);
 
-    this.api.chat(text, this.conversationId).subscribe({
+    this.reqId = (globalThis as any).crypto?.randomUUID?.()
+      || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    this.chatSub = this.api.chat(text, this.conversationId, this.reqId).subscribe({
       next: (res) => this._handleResponse(res),
       error: (err) => this._handleError(err),
     });
+  }
+
+  /** 停止本轮：通知后端 + 断掉前端请求，已执行的步骤保留 */
+  stop(): void {
+    if (!this.loading) return;
+    this._log('WARN', '用户点了停止，正在中断本轮…');
+    if (this.reqId) {
+      this.api.cancelChat(this.reqId).subscribe({ error: () => undefined });
+    }
+    this.chatSub?.unsubscribe();
+    this.chatSub = undefined;
+    this._pushAi('已停止本次操作（后面的步骤没有再执行）。', true);
   }
 
   onKey(e: KeyboardEvent): void {
@@ -169,6 +237,7 @@ export class Chat implements OnInit, OnDestroy {
   // ---------------------------------------------------------------- 响应
 
   private _handleResponse(res: any): void {
+    this.chatSub = undefined;
     const data = res?.data ?? {};
     const result = data.result ?? {};
     const isNew = this.conversationId === null;
@@ -210,6 +279,13 @@ export class Chat implements OnInit, OnDestroy {
         this._log('ERROR', `${call} → 执行失败`);
       }
     }
+
+    // 左栏：高亮被操作的商品，并刷新库存
+    const touched = steps
+      .map((s: any) => s?.args?.name ?? s?.result?.name)
+      .filter((n: any) => typeof n === 'string' && n);
+    if (touched.length) this._markHot(touched);
+    if (steps.length) this.loadProducts();
 
     const summary = (data.reply || '').trim();
     if (summary) {
