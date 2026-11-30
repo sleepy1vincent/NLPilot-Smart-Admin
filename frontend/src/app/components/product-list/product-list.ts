@@ -33,7 +33,7 @@ export class ProductList implements OnInit {
     this.errorMsg = '';
     this.api.getProducts().subscribe({
       next: (res) => {
-        this.products = res.data ?? [];
+        this.products = res.data?.items ?? [];
         this.loading = false;
         this.cdr.detectChanges();
       },

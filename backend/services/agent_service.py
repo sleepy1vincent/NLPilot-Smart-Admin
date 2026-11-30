@@ -102,7 +102,7 @@ def _shrink(result: dict, max_items: int = 10, max_chars: int = 2000) -> str:
     #将字典类型转为字符串
     s = json.dumps(out, ensure_ascii=False, default=str)
     return s if len(s) <= max_chars else s[:max_chars] + "…（已截断）"
-def run_once(msg: str, history: list = None, cancel=None) -> dict:
+def run_once(msg: str, history: list = None, cancel=None, on_step=None) -> dict:
     """单步：模型决策一次→执行一次→结束。
     这就是多步循环的 max_steps=1 特例，只是不产生"观察回灌"。
     """
@@ -116,9 +116,10 @@ def run_once(msg: str, history: list = None, cancel=None) -> dict:
     #ai明确拒绝或者反问
     dialog = _dialog_text(call)
     if dialog is not None:
-        return _pack(call, _none_result(), dialog, 0,
-                     [{"step": 1, "tool": tool, "args": call.get("args") or {},
-                       "ok": False}])
+        step = {"step": 1, "tool": tool, "args": call.get("args") or {}, "ok": False}
+        if on_step:
+            on_step(step)
+        return _pack(call, _none_result(), dialog, 0, [step])
     #并没有任何调用
     if not decision["executed"]:
         return _pack(call, _none_result(), _no_tool_text(call), 0, [])
@@ -128,6 +129,8 @@ def run_once(msg: str, history: list = None, cancel=None) -> dict:
     result = _enrich(product_service.handle(call))
     step = {"step": 1, "tool": tool, "args": call.get("args") or {},
             "ok": bool(result.get("ok"))}
+    if on_step:
+        on_step(step)
     #如果工具调取中需要确认选项
     if result.get("need_confirm") or result.get("need_clarify"):
         return _pack(call, {**result, "kind": "none", "executed": False},
@@ -139,7 +142,7 @@ def run_once(msg: str, history: list = None, cancel=None) -> dict:
         step["result"] = result
     return _pack(call, result, "", executed, [step])
 #多步函数
-def run_loop(msg: str, history: list = None, max_steps: int = MAX_STEPS, cancel=None) -> dict:
+def run_loop(msg: str, history: list = None, max_steps: int = MAX_STEPS, cancel=None, on_step=None) -> dict:
     """多步：决策 → 执行 → 观察回灌 → 再决策……直到模型收尾或触顶。
 六个出口：
       1. 模型不调工具       → 文字作为总结
@@ -155,6 +158,16 @@ def run_loop(msg: str, history: list = None, max_steps: int = MAX_STEPS, cancel=
     #压缩上文
     messages = nlu_service.build_messages(msg, history)
     steps, seen = [], set()
+
+    def emit(entry):
+        steps.append(entry)
+        if on_step:
+            try:
+                on_step(entry)
+            except Exception as e:
+                print(f"[stream] on_step 失败: {e}")
+        return entry
+
     executed = 0
     #记录是否已经进行一次写操作了
     write_done = False
@@ -182,20 +195,20 @@ def run_loop(msg: str, history: list = None, max_steps: int = MAX_STEPS, cancel=
         #大模型要求clarify / refuse
         dialog = _dialog_text(call)
         if dialog is not None:
-            steps.append({"step": step + 1, "tool": tool, "args": args, "ok": False})
+            emit({"step": step + 1, "tool": tool, "args": args, "ok": False})
             return _pack(call, _none_result(), dialog, executed, steps)
 
         #同名同参重复调用
         key = (tool, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
         if key in seen:
-            steps.append({"step": step + 1, "tool": tool, "args": args,
+            emit({"step": step + 1, "tool": tool, "args": args,
                           "skipped": "重复调用"})
             break
         seen.add(key)  #记录调取记录
 
         #本轮已经写过一次，再写就掐掉
         if tool not in READ_ONLY and write_done:
-            steps.append({"step": step + 1, "tool": tool, "args": args,
+            emit({"step": step + 1, "tool": tool, "args": args,
                           "skipped": "本轮已执行过写操作，不再重复写"})
             break
         #剩下的正常去product
@@ -209,7 +222,7 @@ def run_loop(msg: str, history: list = None, max_steps: int = MAX_STEPS, cancel=
         if ok:
             executed += 1 #执行次数+1
             entry["result"] = result
-        steps.append(entry)
+        emit(entry)
 
         #工具提问或反问，交给前端，不继续
         if result.get("need_confirm") or result.get("need_clarify"):

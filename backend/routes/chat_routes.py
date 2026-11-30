@@ -37,9 +37,13 @@ POST /api/chat/confirm
     失败 → HTTP 400/404/409，data: null，message: 原因
            （删除影响 0 行 → 409；价格本来就是该值 → 200 但 affected=0）
 """
+import json
+import queue
+import threading
+import time
 import uuid
 
-from flask import Blueprint, request
+from flask import Blueprint, request, Response
 
 from config import Config
 from services import agent_service, rag_services, cancel_service
@@ -47,6 +51,22 @@ from response import success, error
 from dao import product_dao, conversation_dao
 
 bp = Blueprint("chat", __name__, url_prefix="/api")
+
+
+def _finalize(conv_id, msg, payload):
+    """落库并返回要展示的回复（/chat 与 /chat/stream 共用）。"""
+    shown = payload.get("reply") or payload["result"].get("message") or ""
+    if not shown and payload.get("executed"):
+        shown = "（已执行）"
+    try:
+        conversation_dao.add_message(conv_id, "user", msg)
+        if shown:
+            conversation_dao.add_message(conv_id, "ai", shown)
+        conversation_dao.add_actions(conv_id, payload.get("steps") or [])
+    except Exception as e:
+        print(f"[会话] 记录失败 conv={conv_id}: {e}")
+    payload["conversation_id"] = conv_id
+    return shown
 
 
 @bp.route("/chat", methods=["POST"])
@@ -72,24 +92,73 @@ def chat():
             payload = agent_service.run_once(msg, history, cancel=cancel_ev)
     finally:
         cancel_service.finish(request_id)
-    #读取模型回复
-    shown = payload.get("reply") or payload["result"].get("message") or ""
-    #如果没有回复则加上默认值
-    if not shown and payload.get("executed"):
-        shown = "（已执行）"
-    try:
-        conversation_dao.add_message(conv_id, "user", msg)
-        if shown:
-            conversation_dao.add_message(conv_id, "ai", shown)
-        # 动作日志落库：历史会话也能看到"AI 干了什么"
-        conversation_dao.add_actions(conv_id, payload.get("steps") or [])
-    except Exception as e:
-        print(f"[会话] 记录失败 conv={conv_id}: {e}")
-
-    payload["conversation_id"] = conv_id
+    shown = _finalize(conv_id, msg, payload)
     payload["request_id"] = request_id
     return success(data=payload, message=shown or "（无回复）")
 
+
+
+
+@bp.route("/chat/stream", methods=["POST"])
+def chat_stream():
+    """SSE 版本：每执行一步就推一个 event，前端边收边渲染。"""
+    body = request.get_json(silent=True) or {}
+    msg = (body.get("message") or "").strip()
+    conv_id = body.get("conversation_id")
+    if not msg:
+        return error("message 不能为空", code=400)
+    try:
+        conv_id = int(conv_id) if conv_id else conversation_dao.create()
+    except (TypeError, ValueError):
+        return error("conversation_id 不合法", code=400)
+
+    request_id = (body.get("request_id") or "").strip() or uuid.uuid4().hex
+    history = conversation_dao.history(conv_id, turns=6)
+    q = queue.Queue()
+    cancel_ev = cancel_service.begin(request_id)
+    t0 = time.time()
+
+    def worker():
+        try:
+            def on_step(entry):
+                ev = dict(entry)
+                ev["at"] = time.strftime("%H:%M:%S")
+                ev["elapsed_ms"] = int((time.time() - t0) * 1000)
+                q.put(("step", ev))
+
+            if Config.CHAT_LOOP:
+                payload = agent_service.run_loop(msg, history, cancel=cancel_ev, on_step=on_step)
+            else:
+                payload = agent_service.run_once(msg, history, cancel=cancel_ev, on_step=on_step)
+            payload["request_id"] = request_id
+            shown = _finalize(conv_id, msg, payload)
+            payload["reply"] = payload.get("reply") or shown
+            q.put(("done", payload))
+        except Exception as exc:
+            q.put(("error", {"message": str(exc)}))
+        finally:
+            cancel_service.finish(request_id)
+            q.put(("__end__", None))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def gen():
+        yield ": connected\n\n"
+        while True:
+            try:
+                kind, data = q.get(timeout=15)
+            except queue.Empty:
+                yield ": ping\n\n"
+                continue
+            if kind == "__end__":
+                break
+            yield "event: " + kind + "\ndata: " + json.dumps(data, ensure_ascii=False, default=str) + "\n\n"
+
+    resp = Response(gen(), mimetype="text/event-stream")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    resp.headers["Connection"] = "keep-alive"
+    return resp
 
 @bp.route("/chat/cancel", methods=["POST"])
 def cancel_chat():

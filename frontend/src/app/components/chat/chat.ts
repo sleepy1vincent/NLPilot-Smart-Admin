@@ -1,10 +1,11 @@
 import {
-  Component, ChangeDetectorRef, ElementRef, OnDestroy, OnInit, ViewChild, inject,
+  Component, ChangeDetectorRef, ElementRef, HostListener, OnDestroy, OnInit, ViewChild, inject,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../services/api.service';
 import { Product } from '../../models/product.model';
+import { VoiceService } from '../../services/voice.service';
 
 /** 对话区只放"话"：用户输入 + AI 的回复 / 模板话术 */
 interface ChatMessage {
@@ -51,12 +52,14 @@ export class Chat implements OnInit, OnDestroy {
 
   // 左侧控制台
   products: Product[] = [];
+  productTotal = 0;
   stats = { total: 0, stock: 0, low: 0, categories: 0 };
   private hot = new Set<string>();
   private hotTimer: any;
 
   // 本轮请求：用于「停止」
   private chatSub?: Subscription;
+  private abort?: AbortController;
   private reqId = '';
   expanded = new Set<number>();
 
@@ -64,11 +67,20 @@ export class Chat implements OnInit, OnDestroy {
 
   private api = inject(ApiService);
   private cdr = inject(ChangeDetectorRef);
+  readonly voice = inject(VoiceService);
+
+  // 语音输入状态
+  asrReady = false;
+  micBusy = false;
+  micSeconds = 0;
+  micError = '';
+  private micTimer: any;
   private timer: any;
 
   ngOnInit(): void {
     this.refreshConversations();
     this.loadProducts();
+    this._checkAsr();
     this._tick();
     this.timer = setInterval(() => this._tick(), 1000);
   }
@@ -76,6 +88,8 @@ export class Chat implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     if (this.timer) clearInterval(this.timer);
     if (this.hotTimer) clearTimeout(this.hotTimer);
+    if (this.micTimer) clearInterval(this.micTimer);
+    this.voice.cancel();
   }
 
   private _tick(): void {
@@ -86,12 +100,137 @@ export class Chat implements OnInit, OnDestroy {
     this.cdr.detectChanges();
   }
 
+  // ---------------------------------------------------------------- 语音
+
+  private _checkAsr(): void {
+    this.api.asrHealth().subscribe({
+      next: (res) => {
+        this.asrReady = !!res?.data?.ready;
+        this.cdr.detectChanges();
+      },
+      error: () => { this.asrReady = false; },
+    });
+  }
+
+  /** 点一下开始录，再点一下结束并上送识别 */
+  async toggleMic(): Promise<void> {
+    if (this.loading || this.micBusy) return;
+
+    if (this.voice.recording()) {
+      await this._finishMic();
+      return;
+    }
+    if (!this.asrReady) {
+      this.micError = '语音识别未就绪：后端没装 faster-whisper 或未启动';
+      this.cdr.detectChanges();
+      return;
+    }
+
+    try {
+      await this.voice.start();
+      this.micError = '';
+      this.micSeconds = 0;
+      this._log('INFO', '开始录音…');
+      this.micTimer = setInterval(() => {
+        this.micSeconds += 1;
+        if (this.micSeconds >= 30) this._finishMic();
+        this.cdr.detectChanges();
+      }, 1000);
+      this.cdr.detectChanges();
+    } catch (err: any) {
+      this.micError = this._micErrText(err);
+      this.cdr.detectChanges();
+    }
+  }
+
+  /** 独立「停止」按钮：停止并送识别 */
+  stopMic(): void {
+    if (!this.voice.recording() || this.micBusy) return;
+    this._finishMic();
+  }
+
+  /** Esc：直接丢弃这一段录音 */
+  @HostListener('document:keydown', ['$event'])
+  onDocKey(e: KeyboardEvent): void {
+    if (e.key === 'Escape' && this.voice.recording()) {
+      this.cancelMic();
+      this._log('INFO', '已取消录音');
+    }
+  }
+
+  cancelMic(): void {
+    if (this.micTimer) clearInterval(this.micTimer);
+    this.micTimer = undefined;
+    this.voice.cancel();
+    this.micSeconds = 0;
+    this.cdr.detectChanges();
+  }
+
+  private async _finishMic(): Promise<void> {
+    if (this.micTimer) clearInterval(this.micTimer);
+    this.micTimer = undefined;
+    const seconds = this.micSeconds;
+    let blob: Blob | null = null;
+    try {
+      blob = await this.voice.stop();
+    } catch (err: any) {
+      this.micSeconds = 0;
+      this.micError = '停止录音失败：' + (err?.message || err);
+      this.cdr.detectChanges();
+      return;
+    }
+    this.micSeconds = 0;
+    this._log('INFO', '录音结束（' + seconds + 's），准备识别…');
+    if (!blob) {
+      this.micError = '没有录到声音，已取消';
+      this.cdr.detectChanges();
+      return;
+    }
+    if (seconds < 1) {
+      this.micError = '录音太短（' + seconds + 's），已取消';
+      this.cdr.detectChanges();
+      return;
+    }
+
+    this.micBusy = true;
+    this._log('INFO', '语音识别中…（' + seconds + 's）');
+    this.cdr.detectChanges();
+
+    this.api.transcribe(blob).subscribe({
+      next: (res) => {
+        const text = (res?.data?.text ?? '').trim();
+        this.micBusy = false;
+        if (text) {
+          this.userInput = text;
+          this._log('INFO', '语音转写：' + text + '（' + (res?.data?.ms ?? 0) + 'ms）');
+        } else {
+          this._log('WARN', '语音没听清，输入框未改动');
+        }
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.micBusy = false;
+        this.micError = err?.error?.message || '语音识别失败';
+        this._log('ERROR', '语音识别失败：' + this.micError);
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  private _micErrText(err: any): string {
+    const name = err?.name || '';
+    if (name === 'NotAllowedError') return '麦克风权限被拒绝，请在地址栏放开权限';
+    if (name === 'NotFoundError') return '没有检测到麦克风设备';
+    return '无法开始录音：' + (err?.message || name || '未知错误');
+  }
+
   // ---------------------------------------------------------------- 控制台
 
   loadProducts(): void {
     this.api.getProducts().subscribe({
       next: (res) => {
-        this.products = (res?.data ?? []) as Product[];
+        this.products = (res?.data?.items ?? []) as Product[];
+        this.productTotal = res?.data?.total ?? 0;
         this._recalcStats();
         this.cdr.detectChanges();
       },
@@ -204,10 +343,22 @@ export class Chat implements OnInit, OnDestroy {
 
     this.reqId = (globalThis as any).crypto?.randomUUID?.()
       || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    this.chatSub = this.api.chat(text, this.conversationId, this.reqId).subscribe({
-      next: (res) => this._handleResponse(res),
-      error: (err) => this._handleError(err),
-    });
+    this.abort = new AbortController();
+    const ctrl = this.abort;
+    this.api.streamChat(text, this.conversationId, this.reqId, {
+      step: (e) => this._onStep(e),
+      done: (p) => this._handleResponse({ data: p }, true),
+      error: (m) => this._handleError({ error: { message: m } }),
+    }, ctrl.signal)
+      .catch((err) => {
+        if (err?.name !== 'AbortError') {
+          this._handleError({ error: { message: err?.message || '连接中断' } });
+        }
+      })
+      .finally(() => {
+        this.loading = false;
+        this.cdr.detectChanges();
+      });
   }
 
   /** 停止本轮：通知后端 + 断掉前端请求，已执行的步骤保留 */
@@ -217,6 +368,8 @@ export class Chat implements OnInit, OnDestroy {
     if (this.reqId) {
       this.api.cancelChat(this.reqId).subscribe({ error: () => undefined });
     }
+    this.abort?.abort();
+    this.abort = undefined;
     this.chatSub?.unsubscribe();
     this.chatSub = undefined;
     this._pushAi('已停止本次操作（后面的步骤没有再执行）。', true);
@@ -236,7 +389,7 @@ export class Chat implements OnInit, OnDestroy {
 
   // ---------------------------------------------------------------- 响应
 
-  private _handleResponse(res: any): void {
+  private _handleResponse(res: any, stepsShown = false): void {
     this.chatSub = undefined;
     const data = res?.data ?? {};
     const result = data.result ?? {};
@@ -268,6 +421,7 @@ export class Chat implements OnInit, OnDestroy {
     // 3) 真的执行了工具：动作全部进右侧日志，对话区只放话
     const steps: any[] = Array.isArray(data.steps) ? data.steps : [];
     for (const s of steps) {
+      if (stepsShown) break;
       if (!s) continue;
       const call = `${s.tool}(${this._args(s.args)})`;
       if (s.skipped) {
@@ -332,9 +486,28 @@ export class Chat implements OnInit, OnDestroy {
   }
 
   private _log(level: LogEntry['level'], text: string, detail?: string): void {
-    this.logs.unshift({ time: this._hm(new Date()), level, text, detail });
+    this._logAt(this._hm(new Date()), level, text, detail);
+  }
+
+  private _logAt(time: string, level: LogEntry['level'], text: string, detail?: string): void {
+    this.logs.unshift({ time, level, text, detail });
     if (this.logs.length > 300) this.logs.length = 300;
     this.cdr.detectChanges();
+  }
+
+  /** SSE 推来的一步：立刻上屏 */
+  private _onStep(s: any): void {
+    if (!s) return;
+    const call = `${s.tool}(${this._args(s.args)})`;
+    const at = s.at || this._hm(new Date());
+    if (s.skipped) {
+      this._logAt(at, 'WARN', `${call} 被跳过：${s.skipped}`);
+    } else if (s.ok) {
+      this._logAt(at, 'INFO', `${call} → ${this._summarize(s.result)}`,
+        s.result ? JSON.stringify(s.result) : undefined);
+    } else {
+      this._logAt(at, 'ERROR', `${call} → 执行失败`);
+    }
   }
 
   /** 把后端 action_logs 的一行还原成日志条目 */

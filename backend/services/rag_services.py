@@ -1,4 +1,6 @@
+import hashlib
 import os
+
 import ollama
 import chromadb
 
@@ -22,18 +24,52 @@ def _doc(p:dict)->str:
     return  " ".join(str(x).strip() for x in parts if x and str(x).strip())
 def _embed(text:str):
     return ollama.embeddings(model="bge-m3",prompt=text)["embedding"]
-def init_product(products:list[dict]):
-    """products 每项需要 id/name，可选 category/tags/description"""
+def _hash(doc:str)->str:
+    return hashlib.sha1(doc.encode("utf-8")).hexdigest()[:16]
+
+def init_product(products:list[dict])->int:
+    """增量同步向量库：只重嵌「新商品」和「文本变了」的商品。
+
+    返回本次真正更新了多少条；0 表示索引已是最新。
+    """
     col=_get()
     if not products:
-        return
-    docs = [_doc(p) for p in products]
+        return 0
+
+    # 已入库的 id → 文本指纹（老数据没有 hash，会被当成过期重嵌一次）
+    known={}
+    try:
+        rows=col.get(include=["metadatas"])
+        for i,m in zip(rows.get("ids") or [], rows.get("metadatas") or []):
+            known[str(i)]=(m or {}).get("hash")
+    except Exception as e:
+        print(f"[RAG] 读取已有索引失败，按全量处理: {e}")
+
+    current={str(p["id"]) for p in products}
+    stale=[i for i in known if i not in current]
+    if stale:
+        try:
+            col.delete(ids=stale)
+            print(f"[RAG] 清理已删除商品的向量 {len(stale)} 条")
+        except Exception as e:
+            print(f"[RAG] 清理旧向量失败: {e}")
+
+    todo=[]
+    for p in products:
+        doc=_doc(p)
+        h=_hash(doc)
+        if known.get(str(p["id"])) != h:
+            todo.append((p, doc, h))
+    if not todo:
+        return 0
+
     col.upsert(
-        ids=[str(p["id"])for p in products],
-        documents=docs,
-        embeddings=[_embed(d)for d in docs],
-        metadatas=[{"category": p.get("category") or ""} for p in products],
+        ids=[str(p["id"]) for p,_,_ in todo],
+        documents=[d for _,d,_ in todo],
+        embeddings=[_embed(d) for _,d,_ in todo],
+        metadatas=[{"category": p.get("category") or "", "hash": h} for p,_,h in todo],
     )
+    return len(todo)
 def search_products(query:str,top_k:int=3):
     col=_get()
     if col.count()==0:

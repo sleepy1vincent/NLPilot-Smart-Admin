@@ -710,6 +710,28 @@ python run.py      # 或 Windows 双击 启动.bat
 > 项目换过位置（换盘、改目录）后，PyCharm 记的仍是旧解释器路径，会报
 > `Cannot run program "…\.venv\Scripts\python.exe"`；按第 2 步重新指一次即可。
 
+### 7. 语音输入（可选）
+
+语音只是**输入方式**：识别出的文字填进输入框，改完再发送，后面走的还是 `/api/chat`。
+没装模型也能正常启动，只是麦克风不可用（`/api/asr/health` 返回 `ready:false`）。
+
+```bash
+pip install -r backend/requirements-asr.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+set HF_ENDPOINT=https://hf-mirror.com        # 首次会下 ~460MB 模型
+```
+
+可选环境变量（`backend/.env`）：
+
+```ini
+ASR_ENABLED=1        # 0 关闭语音，前端按钮会提示未就绪
+ASR_MODEL=small      # base / small / medium
+ASR_DEVICE=cpu       # 有 CUDA 环境可改 cuda
+ASR_MAX_SECONDS=30
+```
+
+> 第一次请求会加载模型（几秒到十几秒），之后常驻内存；录音上限 30 秒。
+> 识别失败不影响打字，按钮会给出具体原因（权限 / 没设备 / 模型未装）。
+
 ---
 
 ## 前端界面：左对话 / 右 AI 日志
@@ -791,7 +813,7 @@ NLPilot - Smart Admin/
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 + 数据质量 + 向量库状态 |
-| GET | `/api/products?name=` | 查询商品（`name` 模糊匹配，可省略） |
+| GET | `/api/products?name=&limit=&offset=` | 查询商品（默认 200 条、上限 500；返回 `{items,total,limit,offset}`） |
 | POST | `/api/products` | 新增商品 `{name, price, stock}`（自动打标） |
 | PUT | `/api/products/<name>` | 修改 `{price?, stock?}` |
 | DELETE | `/api/products/<name>` | 删除商品（同步删除向量） |
@@ -799,8 +821,11 @@ NLPilot - Smart Admin/
 | POST | `/api/sales` | 记录销售 `{name, quantity, unit_price?}` |
 | GET | `/api/sales/summary?name=&days=` | 销量汇总 |
 | GET | `/api/purchases?name=&days=` | 查询进货记录 |
-| POST | `/api/chat` | 自然语言入口 `{message, history, request_id}` |
+| POST | `/api/chat` | 自然语言入口 `{message, history, request_id}`（同步，返回全部步骤） |
+| POST | `/api/chat/stream` | 同上，但走 SSE：每步一个 `event: step`，最后 `done` |
 | POST | `/api/chat/cancel` | 停止本轮 `{request_id}`（前端点「停止」时调用） |
+| POST | `/api/asr` | 语音转文字（multipart：`audio` 文件，返回 `{text, ms}`） |
+| GET | `/api/asr/health` | 语音模型是否就绪 `{enabled, ready, model}` |
 | POST | `/api/chat/confirm` | 二次确认 `{action, target, data}` |
 
 **响应格式**（HTTP 状态码与 `code` 字段一致）：

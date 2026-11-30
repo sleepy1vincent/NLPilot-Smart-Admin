@@ -47,23 +47,43 @@ def query_products_filtered(name=None, category=None, max_price=None,
             return cur.fetchall()
     finally:
         conn.close()
-def query_products(name=None):
-    """模糊查询"""
+def query_products(name=None, limit=None, offset=0):
+    """模糊查询；limit=None 时返回全部（兼容旧调用）。"""
+    sql = ("SELECT id, name, price, stock, category, tags, description, last_update "
+           "FROM product_lists")
+    args = []
+    if name:
+        sql += " WHERE name LIKE %s"
+        args.append(f"%{name}%")
+    sql += " ORDER BY id"
+    if limit is not None:
+        sql += " LIMIT %s OFFSET %s"
+        args.extend([int(limit), int(offset or 0)])
+
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            if name:
-                cur.execute(
-                    "SELECT id, name, price, stock, category, tags, description, last_update "
-                    "FROM product_lists WHERE name LIKE %s ORDER BY id",
-                    (f"%{name}%",),
-                )
-            else:
-                cur.execute(
-                    "SELECT id, name, price, stock, category, tags, description, last_update "
-                    "FROM product_lists ORDER BY id"
-                )
+            cur.execute(sql, args)
             return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def count_products(name=None) -> int:
+    """总数，用于分页。"""
+    sql = "SELECT COUNT(*) AS n FROM product_lists"
+    args = []
+    if name:
+        sql += " WHERE name LIKE %s"
+        args.append(f"%{name}%")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, args)
+            row = cur.fetchone()
+            if not row:
+                return 0
+            return int(row["n"] if isinstance(row, dict) else row[0])
     finally:
         conn.close()
 def get_by_name(name):

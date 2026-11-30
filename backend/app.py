@@ -1,9 +1,20 @@
+import sys
+
+# Windows 控制台默认 GBK，日志里的 emoji 会抛 UnicodeEncodeError；这里只把
+# 无法编码的字符替换掉，不改编码本身。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 from flask import Flask
 from flask_cors import CORS
 from config import Config
 from routes.product_routes import bp as product_bp
 from routes.purchases_routes import bp as purchases_bp
 from routes.chat_routes import bp as chat_bp
+from routes.asr_routes import bp as asr_bp
 from routes.sales_routes import bp as sales_bp
 from response import success
 from dao import product_dao
@@ -15,6 +26,10 @@ app.register_blueprint(product_bp)
 app.register_blueprint(chat_bp)
 app.register_blueprint(sales_bp)
 app.register_blueprint(purchases_bp)
+app.register_blueprint(asr_bp)
+
+# 上传音频的上限（聊天 JSON 很小，不受影响）
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 
 def _boot_check():
     """启动自检：同步索引 + 报告标签覆盖率。任何异常都不阻止启动。"""
@@ -26,10 +41,17 @@ def _boot_check():
         print(f"[自检] action_logs 建表失败（历史日志不可用）: {e}")
     try:
         rows = product_dao.query_products()
-        rag_services.init_product([{
+        import time as _t
+        _t0 = _t.time()
+        changed = rag_services.init_product([{
             "id": r["id"], "name": r["name"], "category": r.get("category"),
             "tags": r.get("tags"), "description": r.get("description"),
         } for r in rows])
+        _cost = (_t.time() - _t0) * 1000
+        if changed:
+            print(f"[自检] 向量索引增量更新 {changed} 条（{_cost:.0f}ms）")
+        else:
+            print(f"[自检] 向量索引已是最新（{len(rows)} 条，{_cost:.0f}ms）")
 
         missing = [r["name"] for r in rows if not (r.get("description") or "").strip()]
         total = len(rows)

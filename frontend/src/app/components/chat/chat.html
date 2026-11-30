@@ -62,7 +62,7 @@
       <div class="panel growth">
         <div class="panel-head">
           <h3>商品与库存</h3>
-          <span class="hint">AI 动过的行会高亮 5 秒</span>
+          <span class="hint">共 {{ productTotal }} 条 · AI 动过的行会高亮 5 秒</span>
         </div>
         <div class="table-wrap">
           <table>
@@ -118,14 +118,35 @@
         </div>
 
         <div class="composer">
+          <button
+            class="mic"
+            [class.on]="voice.recording()"
+            [disabled]="loading || micBusy"
+            (click)="toggleMic()"
+            [title]="asrReady ? '点击开始 / 再点结束' : '语音识别未就绪'"
+          >
+            {{ voice.recording() ? '■ ' + micSeconds + 's' : '🎤' }}
+          </button>
           <input
             [(ngModel)]="userInput"
             (keyup.enter)="send()"
             placeholder="输入指令，Enter 发送"
             [disabled]="loading"
           />
+          @if (voice.recording()) {
+            <button class="mic-stop" (click)="stopMic()">停止并识别</button>
+          }
           <button (click)="send()" [disabled]="loading || !userInput.trim()">发送</button>
         </div>
+        @if (voice.recording()) {
+          <div class="mic-hint">录音中 {{ micSeconds }}s · 点「停止并识别」结束，Esc 取消</div>
+        }
+        @if (micBusy) {
+          <div class="mic-hint">识别中…</div>
+        }
+        @if (micError) {
+          <div class="mic-err">{{ micError }}<button (click)="micError = ''">×</button></div>
+        }
       </section>
 
       <section class="pane ops-pane">

@@ -9,10 +9,20 @@ bp = Blueprint("product", __name__, url_prefix="/api")
 # ============ 查询列表 ============
 @bp.route("/products", methods=["GET"])
 def get_products():
-    """查询商品，支持 ?name=xxx 模糊查询"""
+    """查询商品：?name= 模糊查询，?limit=&offset= 分页（上限 500）"""
     name = request.args.get("name")
-    rows = product_dao.query_products(name)
-    return success(data=rows, message=f"共 {len(rows)} 条")
+    try:
+        limit = int(request.args.get("limit", 200))
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        return error("limit / offset 必须是整数", code=400)
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+
+    rows = product_dao.query_products(name, limit=limit, offset=offset)
+    total = product_dao.count_products(name)
+    return success(data={"items": rows, "total": total, "limit": limit, "offset": offset},
+                   message=f"共 {total} 条")
 
 
 # ============ 新增 ============

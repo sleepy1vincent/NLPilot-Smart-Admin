@@ -124,6 +124,26 @@ tr.hot td.nm { color: #38bdf8; }
 }
 .composer button:hover:not(:disabled) { background: #2481a1; }
 .composer button:disabled { opacity: .4; cursor: not-allowed; }
+.composer .mic {
+  flex: none; width: 38px; padding: 0; font-size: 15px;
+  background: #16202c; border: 1px solid #26354a; color: #9fb0c6; border-radius: 8px;
+}
+.composer .mic:hover:not(:disabled) { background: #1c2836; color: #dbe6f5; }
+.composer .mic.on {
+  background: #3a1618; border-color: #6b2226; color: #fca5a5;
+  animation: mic-pulse 1.2s ease-in-out infinite;
+}
+@keyframes mic-pulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+.mic-hint { padding: 0 12px 8px; font-size: 11.5px; color: #7c8aa0; }
+.composer .mic-stop {
+  flex: none; background: #3a1618; border: 1px solid #6b2226; color: #fca5a5;
+  border-radius: 8px; font-size: 12px; padding: 0 12px; cursor: pointer;
+}
+.composer .mic-stop:hover { background: #4a1b1e; }
+.mic-err {
+  padding: 0 12px 8px; font-size: 11.5px; color: #f87171; display: flex; gap: 8px; align-items: center;
+}
+.mic-err button { background: transparent; border: none; color: #f87171; cursor: pointer; font-size: 13px; }
 
 .log-body { flex: 1; min-height: 0; overflow: auto; padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
 .log-line { display: flex; flex-wrap: wrap; gap: 7px; font-size: 12px; line-height: 1.6; }
