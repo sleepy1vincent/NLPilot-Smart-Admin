@@ -37,7 +37,7 @@ def inspect(call: dict) -> dict:
     """判断"这次到底有没有执行"。
 
     参数
-      call: nlu_service.recognize 的返回（固定 6 字段，靠 kind 区分）
+      call: nlu_service.recognize 的返回（字段固定，靠 kind 区分；calls 是全部工具调用）
             这里不看 ok、不看 message，只看 kind —— 文本内容不参与判定。
 
     返回

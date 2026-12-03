@@ -65,9 +65,12 @@ def handle(call: dict) -> dict:
     入参是 nlu_service 的固定结构：这里只处理 kind=="tool" 的情况，
     其它情况（text / error）在 agent_service 就被拦下了，不该走到这里。
     """
-    #防御：只有 tool 才是"要执行"
+    # 防御：只有 tool 才是"要执行"。
+    # 走到这里说明上层分流写错了（比如漏传 kind），必须当场炸，
+    # 不能返回"业务失败"——那会把代码 bug 伪装成"查无此商品"。
     if call.get("kind") != "tool":
-        return {"ok": False, "message": call.get("message") or "没有可执行的工具调用"}
+        raise ValueError(
+            f"product_service.handle 只接受工具调用，收到 kind={call.get('kind')!r}：{call!r}")
     #取出参数
     tool = call.get("tool")
     args = call.get("args") or {}

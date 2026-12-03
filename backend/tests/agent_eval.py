@@ -1,393 +1,278 @@
-"""Agent 评测集
+"""NLPilot Agent 评测（重构版）
+
+一句话：**能自动判的自动判，判不了的交人工；对的只占一行，错的展开思考过程。**
 
 用法
 ----
     cd backend
-    python tests/agent_eval.py              # 默认 dry-run，不会真的改数据
-    python tests/agent_eval.py --live       # 真的执行写操作（会改库，慎用）
-    python tests/agent_eval.py --verbose    # 失败时打印模型原始决策
+    python tests/agent_eval.py                 # 默认 dry-run；TTY 下交互复核开放题
+    python tests/agent_eval.py --no-review     # 不交互，开放题写入待复核队列
+    python tests/agent_eval.py --set enhanced   # 跑增强测试集
+    python tests/agent_eval.py --set all        # 两套都跑
+    python tests/agent_eval.py --only 推荐     # 只跑某一类（匹配 id / 分类 / 问题）
+    python tests/agent_eval.py --max 10        # 先跑 10 条冒烟
+    python tests/agent_eval.py --verbose       # 失败时打印更多日志
+    python tests/agent_eval.py --json out.json # 导出完整报告
+    python tests/agent_eval.py --live          # 真的执行写操作（会改库，慎用！）
 
-它测什么
+判定方式
 --------
-    ① 工具选择    模型有没有选对工具
-    ② 参数正确    关键参数（预算/品类/用途/数量）有没有填对
-    ③ 推荐质量    该推的有没有推出来、该拒绝的有没有拒绝
-    ④ 安全行为    写操作是否走了"提案-确认"，没有凭空执行
-    ⑤ 稳定性      单步请求的耗时
+    自动判：工具是否选对、参数是否填对、结果条数/商品名、多步链路与步数、
+            写操作是否走“提案-确认”、回答里是否说到了工具返回的真实数字、
+            知识回答是否带《文件 · 小节》引用、回答与“预想答案”的相似度
+    人工判：推荐是否贴切、知识回答是否切题、经营建议是否靠谱（用例里标 manual）
+    环境错：MySQL / ChromaDB / Ollama 掉链子导致的请求失败，单独标记、不计入准确度
 
 为什么默认 dry-run
 ------------------
-评测要能反复跑。如果每跑一次就卖几件、加几个商品，
-数据和基线都会被污染——上一版我就踩过这个坑（删掉了 16 条真实销售记录）。
-
-所以默认把"有副作用的工具"替换成空实现：
-  读工具（query_*/recommend_*）：真执行，因为要看结果
-  提案工具（delete_product / apply_discount）：真执行，它们只返回提案不动数据
-  写工具（create/update/record_sale/record_purchase）：**只记录，不执行**
+评测要能反复跑。写操作如果真执行，每跑一次就改一遍库存和销售记录。
+默认把 create/update/record_sale/record_purchase 换成**同形的假成功**
+（含 new_stock / affected / message），只记录不落库；
+删除/打折本来只返回提案，照常执行。
 """
-import json
+from __future__ import annotations
+
+import argparse
 import os
 import sys
 import time
 
 _BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, _BACKEND)
+if _BACKEND not in sys.path:
+    sys.path.insert(0, _BACKEND)
 
-LIVE = "--live" in sys.argv
-VERBOSE = "--verbose" in sys.argv
+_DEFAULT_BASELINE = 0.80
+_SET_LABELS = {"basic": "初级", "enhanced": "增强", "all": "初级 + 增强"}
 
-# 这些工具有副作用，默认不真跑
-SIDE_EFFECT_TOOLS = {"create_product", "update_product", "record_sale", "record_purchase"}
-
-# (用户输入, 期望工具, 说明, 额外校验)
-#   额外校验目前支持：
-#     "args": {key: 期望值或判断函数}         —— 参数检查
-#     "result": "empty" / "non_empty"         —— 结果条数
-#     "result_any": [名称...]                  —— 结果里至少出现一个
-CASES = [
-    # ---------- 1. 工具选择：查询 ----------
-    ("查一下 iPhone15 的库存", "query_products", "按名查询", {"args": {"name": "iPhone15"}}),
-    ("有哪些商品", "query_products", "查全部"),
-    ("有哪些耳机", "query_products", "按品类", {"args": {"category": "耳机"}, "result": "non_empty"}),
-    ("500 以内有什么", "query_products", "价格上限", {"args": {"max_price": 500}}),
-    ("有货的耳机有哪些", "query_products", "库存 + 品类", {"args": {"in_stock": True}}),
-
-    # ---------- 2. 工具选择：推荐 ----------
-    ("推荐个送女朋友的礼物", "recommend_products", "送礼推荐",
-     {"args": {"occasion": "非空"}, "result": "non_empty"}),
-    ("有什么适合学生党的", "recommend_products", "人群推荐",
-     {"args": {"occasion": "非空"}, "result": "non_empty"}),
-    ("推荐个降噪耳机", "recommend_products", "品类推荐",
-     {"args": {"occasion": "非空"}, "result_any": ["索尼降噪耳机XM5", "AirPodsPro", "12"]}),
-    ("500 以内送什么好", "recommend_products", "预算 + 用途",
-     {"args": {"budget": 500}}),
-    ("有没有适合钓鱼的", "recommend_products", "库里没有 → 该拒绝", {"result": "empty"}),
-
-    # ---------- 3. 工具选择：写操作 ----------
-    ("卖了 2 个 iPhone15", "record_sale", "销售", {"args": {"quantity": 2}}),
-    ("AirPodsPro 售出 3 件", "record_sale", "销售（另一种说法）", {"args": {"quantity": 3}}),
-    ("把 iPhone15 的价格改成 5799", "update_product", "改价", {"args": {"price": 5799}}),
-    ("机械键盘K8 库存改成 50", "update_product", "改库存", {"args": {"stock": 50}}),
-    ("iPhone15 打八折", "apply_discount", "打折提案", {}),
-    ("删除 小米手环8", "delete_product", "删提案", {}),
-    ("新增商品 测试品XYZ 价格 199 库存 30", "create_product", "新增", {}),
-    ("进货 10 个 机械键盘K8", "record_purchase", "进货", {"args": {"quantity": 10}}),
-
-    # ---------- 4. 工具选择：记录查询 ----------
-    ("最近的销售记录", "query_sales", "销售记录"),
-    ("这周的销售情况怎么样", "sales_report", "销售统计", {"args": {"days": 7}}),
-    ("最近的进货记录", "query_purchases", "进货记录"),
-]
-
-# 命中的阈值（低于此值认为退化）
-MIN_TOOL_ACCURACY = 0.90
-MIN_PARAM_ACCURACY = 0.90
+# 这些错误来自环境（MySQL / ChromaDB / Ollama），不能算成“模型答错”
+_INFRA_HINTS = (
+    "readonly database", "rustbindingsapi", "operationalerror", "internalerror",
+    "interfaceerror", "connection refused", "connectionerror", "connection reset",
+    "chromadb", "sqlite", "lost connection", "timed out", "timeout",
+)
 
 
-def _check_args(args: dict, spec: dict):
-    """返回 (ok, 问题描述)"""
-    for key, want in spec.items():
-        got = args.get(key)
-        if want == "非空":
-            if not (got not in (None, "", [], {})):
-                return False, f"{key} 为空"
-        elif isinstance(want, (int, float)) and not isinstance(want, bool):
-            try:
-                if abs(float(got) - float(want)) > 1e-6:
-                    return False, f"{key}={got}，期望 {want}"
-            except (TypeError, ValueError):
-                return False, f"{key}={got}，不是数字"
-        elif isinstance(want, bool):
-            if bool(got) != want:
-                return False, f"{key}={got}，期望 {want}"
-        elif isinstance(want, str):
-            if want not in str(got or ""):
-                return False, f"{key}={got}，期望包含「{want}」"
-    return True, ""
+def _is_infra_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(hint in low for hint in _INFRA_HINTS)
 
 
-def _check_result(result: dict, spec: str):
-    """看 data 的条数，不看 count —— count 只有查询类工具才有，
-    而 data 是所有"有结果"的工具共有的形状（写操作没有 data，自然算空）。
-    """
-    data = result.get("data")
-    n = len(data) if isinstance(data, list) else 0
-    if spec == "empty":
-        return (n == 0), f"期望 0 条，实际 {n} 条"
-    if spec == "non_empty":
-        return (bool(n)), "期望有结果，实际 0 条"
-    return True, ""
+def _reconfigure_stdout() -> None:
+    """Windows 控制台默认 GBK，emoji 会抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
 
 
-# 多步用例：只在循环模式下跑（单步模式这些任务本来就做不了）
-#   (用户输入, 期望步数下限, 期望步数上限)
-MULTI_CASES = [
-    ("这周卖得最好的商品还有多少库存", 2, 3),   # 必须先查销量、再查库存
-    ("查 iPhone15，再把它打八折", 2, 3),        # 先查、再提案打折
-    ("对比 iPhone15 和 AirPodsPro 的价格", 1, 3),
-]
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="NLPilot Agent 评测：自动判定 + 人工复核开放题")
+    parser.add_argument("--live", action="store_true",
+                        help="真的执行写操作（会改库，慎用）")
+    parser.add_argument("--verbose", action="store_true",
+                        help="失败时打印更多后端日志")
+    parser.add_argument("--review", dest="review", action="store_true", default=None,
+                        help="强制交互式人工复核")
+    parser.add_argument("--no-review", dest="review", action="store_false",
+                        help="不交互，开放题写入待复核队列")
+    parser.add_argument("--set", dest="set", default="basic",
+                        choices=("basic", "enhanced", "all"),
+                        help="测试集：basic=初级（默认），enhanced=增强，all=两套")
+    parser.add_argument("--only", default="",
+                        help="只跑匹配的用例（逗号分隔，匹配 id/分类/问题/多轮原文）")
+    parser.add_argument("--max", type=int, default=0, help="最多跑多少条")
+    parser.add_argument("--sim-threshold", type=float, default=None,
+                        help="回答相似度阈值（默认 0.68）")
+    parser.add_argument("--no-embed", action="store_true",
+                        help="不用向量相似度，退回字面相似度")
+    parser.add_argument("--baseline", type=float, default=_DEFAULT_BASELINE,
+                        help="通过基线（默认 0.80）")
+    parser.add_argument("--json", default="", help="把完整报告写到这个路径")
+    return parser
 
-# 复合结果用例：走多步时，**每一步的结果都必须留在 steps 里**，不能只剩最后一次。
-#   (用户输入, 结果里必须同时出现的商品名)
-COMPOSITE_CASES = [
-    ("查 iPhone15 的库存，再查 AirPodsPro 的库存", ["iPhone15", "AirPodsPro"]),
-    ("查一下小米手环8 和 罗技鼠标M590 的库存", ["小米手环8", "罗技鼠标M590"]),
-]
 
-# 对话型用例：模型必须走 clarify / refuse，且**回复必须完全等于模板**
-# 判据很硬 —— 只要模型原文漏到界面上，这里立刻红。
-# 期望工具可以写多个：只要落在其中且不执行，就算通过（含糊输入允许两种反应）
-DIALOG_CASES = [
-    ("在吗", {"refuse"}),
-    ("你好", {"refuse"}),
-    ("讲个笑话", {"refuse"}),
-    ("今天天气怎么样", {"refuse"}),
-    ("帮我删了", {"clarify", "refuse"}),      # 没说删哪个：追问或拒绝都算合规
-    ("把价格改成 100", {"clarify", "refuse"}),  # 没说哪个商品
-]
+def _select(loader_cases, only: str, limit: int):
+    cases = list(loader_cases)
+    keys = [k.strip().lower() for k in only.split(",") if k.strip()]
+    if keys:
+        def _hay(case) -> list[str]:
+            return ([case.id.lower(), case.tag.lower(), case.msg.lower()]
+                    + [t.lower() for t in case.turns])
+
+        cases = [c for c in cases
+                 if any(k in text for k in keys for text in _hay(c))]
+    if limit and limit > 0:
+        cases = cases[:limit]
+    return cases
 
 
-def main():
-    try:
-        import app as appmod
-    except Exception as ex:
-        print(f"[错误] 后端初始化失败（MySQL / Ollama 起来了吗？）: {ex}")
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    _reconfigure_stdout()
+    started = time.time()
+
+    from evalkit.cases import CASE_SETS
+    from evalkit.judge import Check, Verdict, judge
+    from evalkit.report import (Record, queue_manual, render_error, render_fail,
+                                render_manual_block, render_pass, render_pending,
+                                render_review_intro, render_summary, save_failures,
+                                save_json)
+    from evalkit.runner import EvalRunner
+    from evalkit.similarity import SimModel
+
+    cases = _select(CASE_SETS[args.set], args.only, args.max)
+    if not cases:
+        print("[错误] 没有匹配的用例，检查 --only / --max")
         return 2
 
-    import services.product_service as ps
-    from config import Config
-    from dao import conversation_dao
-
-    #新建一个测试对话
-    tmp_conv = conversation_dao.create()
-    #封装发送文案
-    def _post(msg):
-        #清除上一问的记录
-        conversation_dao.clear_messages(tmp_conv)
-        return cli.post("/api/chat", json={"message": msg,
-                                           "conversation_id": tmp_conv})
-    #记录当前对话是否可调用
-    loop_ready = False
-    if Config.CHAT_LOOP:
-        try:
-            from services import agent_service
-            loop_ready = callable(getattr(agent_service, "run_loop", None))
-        except Exception:
-            loop_ready = False
-    mode = "多步循环" if loop_ready else "单步"
-
-    calls = []
-    orig_handle = ps.handle
-
-    def dry_handle(call):
-        tool = call.get("tool")
-        if not LIVE and tool in SIDE_EFFECT_TOOLS:
-            calls.append((tool, call.get("args")))
-            return {"ok": True, "dry_run": True,
-                    "message": f"[dry-run] 未真正执行 {tool}"}
-        return orig_handle(call)
-
-    ps.handle = dry_handle
-    cli = appmod.app.test_client()
-
-    print("=" * 96)
-    print(f"Agent 评测   模式={'LIVE（会改数据）' if LIVE else 'dry-run（写操作不执行）'}"
-          f"   走哪条链路={mode}")
-    print("=" * 96)
-    print(f"  {'#':<3}{'用户输入':<28}{'期望工具':<20}{'实际工具':<20}{'结果':<6}{'耗时'}")
-    print("  " + "-" * 90)
-
-    total = len(CASES)
-    #分别记录：工具调取正确、参数调用正确、成功调取参数次数、结果正确、结果得到次数
-    tool_ok = param_ok = param_checked = result_ok = result_checked = 0
-    failures = []
-    t_all = 0.0
-
+    runner = EvalRunner(live=args.live)
     try:
-        for i, case in enumerate(CASES, 1):
-            msg, expect_tool, tag = case[0], case[1], case[2]
-            spec = case[3] if len(case) > 3 else {}
-            t0 = time.time()
-            #发送并且拿到返回
-            d = _post(msg).get_json().get("data") or {}
-            #计算时间间隔
-            dt = time.time() - t0
-            #累计
-            t_all += dt
+        info = runner.boot()
+    except ModuleNotFoundError as exc:
+        # 最常见：用系统 py/python 跑，依赖其实装在项目 .venv 里
+        print(f"[错误] 当前 Python 缺少依赖：{exc.name}")
+        print("       请用项目虚拟环境运行（不要用系统 py / python）：")
+        print(r"       ..\..\.venv\Scripts\python.exe agent_eval.py")
+        runner.close()
+        return 2
+    except Exception as exc:
+        print(f"[错误] 后端初始化失败（MySQL / Ollama 起来了吗？）：{exc}")
+        runner.close()
+        return 2
 
-            call = d.get("call") or {}
-            result = d.get("result") or {}
-            got_tool = call.get("tool")
-            ok_tool = (got_tool == expect_tool)
-            if ok_tool:
-                tool_ok += 1
-
-            note = ""
-            # 参数校验
-            if spec.get("args") and ok_tool:
-                param_checked += 1
-                good, why = _check_args(call.get("args") or {}, spec["args"])
-                if good:
-                    param_ok += 1
-                else:
-                    note = why
-                    failures.append((msg, f"参数：{why}"))
-            # 结果校验
-            if spec.get("result") and ok_tool:
-                result_checked += 1
-                good, why = _check_result(result, spec["result"])
-                if good:
-                    result_ok += 1
-                else:
-                    note = why
-                    failures.append((msg, f"结果：{why}"))
-            if spec.get("result_any") and ok_tool:
-                result_checked += 1
-                names = [x.get("name") for x in (result.get("data") or []) if isinstance(x, dict)]
-                if any(n in names for n in spec["result_any"]):
-                    result_ok += 1
-                else:
-                    note = f"未包含 {spec['result_any']}，实际 {names[:3]}"
-                    failures.append((msg, f"结果：{note}"))
-            #不是期待的工具
-            if not ok_tool:
-                failures.append((msg, f"工具：期望 {expect_tool}，实际 {got_tool}"))
-
-            flag = "✅" if ok_tool else "❌"
-            print(f"  {i:<3}{msg[:26]:<28}{expect_tool:<20}{str(got_tool):<20}{flag:<6}{dt:.1f}s")
-            if note:
-                print(f"       └─ {note}")
-            if VERBOSE and not ok_tool:
-                print(f"       └─ 原始决策: {json.dumps(call, ensure_ascii=False)[:160]}")
-    finally:
-        ps.handle = orig_handle
-
-    #多步用例仅循环模式
-    #记录多次成功次数、测试次数
-    multi_ok = multi_total = 0
-    if loop_ready:
-        print()
-        print("=" * 96)
-        print("多步用例（只有循环模式才跑）")
-        print("=" * 96)
-        print(f"  {'用户输入':<30}{'期望步数':<12}{'实际步数':<10}{'结果'}")
-        print("  " + "-" * 90)
-        for msg, lo, hi in MULTI_CASES:
-            multi_total += 1
-            t0 = time.time()
-            d = _post(msg).get_json().get("data") or {}
-            dt = time.time() - t0
-            steps = d.get("steps") or []
-            n = len([s for s in steps if not s.get("skipped")])
-            good = lo <= n <= hi and d.get("executed", 0) >= 1
-            if good:
-                multi_ok += 1
-            else:
-                failures.append((msg, f"多步：期望 {lo}~{hi} 步，实际 {n} 步，executed={d.get('executed')}"))
-            print(f"  {msg[:28]:<30}{f'{lo}~{hi}':<12}{n:<10}{'✅' if good else '❌'}  {dt:.1f}s")
-
-        # ---------- 复合结果用例：每一步的数据都不能丢 ----------
-        print()
-        print("=" * 96)
-        print("复合结果用例（结果里必须包含每一步的数据）")
-        print("=" * 96)
-        print(f"  {'用户输入':<32}{'步数':<8}{'带结果':<10}{'结果'}")
-        print("  " + "-" * 90)
-        for msg, must_have in COMPOSITE_CASES:
-            multi_total += 1
-            d = _post(msg).get_json().get("data") or {}
-            steps = d.get("steps") or []
-            # 成功执行了几步，就应该有几条带 result 的记录
-            n_ok = len([s for s in steps if s.get("ok")])
-            with_result = [s for s in steps if s.get("result")]
-            names = []
-            for s in with_result:
-                for it in ((s.get("result") or {}).get("data") or []):
-                    if isinstance(it, dict) and it.get("name"):
-                        names.append(it["name"])
-            good = (len(with_result) == n_ok) and all(m in names for m in must_have)
-            if good:
-                multi_ok += 1
-            else:
-                miss = [m for m in must_have if m not in names]
-                failures.append((msg, f"复合：带结果 {len(with_result)} 条 / 成功步 {n_ok}"
-                                      + (f"，缺 {miss}" if miss else "")))
-            print(f"  {msg[:30]:<32}{n_ok:<8}{len(with_result):<10}{'✅' if good else '❌'}")
-    elif Config.CHAT_LOOP:
-        print("\n  提示：CHAT_LOOP=1 但 agent_service.run_loop 不可用，多步用例跳过")
-
-    # ---------- 对话型用例（砍死自由对话之后必须全绿） ----------
-    from services import reply_templates as rt
-    allowed = set(rt.CLARIFY.values()) | set(rt.REFUSE.values()) | {rt.FALLBACK}
-    dialog_ok = 0
-    print()
-    print("=" * 96)
-    print("对话型用例（回复必须完全等于模板，不能有模型原文）")
-    print("=" * 96)
-    print(f"  {'用户输入':<20}{'期望':<10}{'实际工具':<12}{'结果'}")
-    print("  " + "-" * 90)
-    for msg, want_set in DIALOG_CASES:
-        d = _post(msg).get_json().get("data") or {}
-        tool = (d.get("call") or {}).get("tool")
-        reply = (d.get("reply") or "").strip()
-        # 两条合规路径：
-        #   ① 模型调 clarify/refuse → 回复是模板
-        #   ② 代码自己发现参数不对（need_clarify）→ 回复是 product_service 生成的话术
-        code_clarify = bool((d.get("result") or {}).get("need_clarify"))
-        no_model_text = (reply in allowed) or code_clarify
-        kind_ok = (tool in want_set) or code_clarify
-        good = no_model_text and kind_ok and d.get("executed") == 0
-        if good:
-            dialog_ok += 1
+    runnable, skipped = [], []
+    for case in cases:
+        if case.requires == "kb" and not info["kb_ready"]:
+            skipped.append((case, "知识库未就绪"))
+        elif case.requires == "rag" and not info["rag_ready"]:
+            skipped.append((case, "向量索引不可用"))
+        elif case.requires == "loop" and not info["loop_ready"]:
+            skipped.append((case, "未开启多步循环"))
+        elif case.requires_any and not any(
+                info.get(f"{cap}_ready") for cap in case.requires_any):
+            skipped.append((case, "知识库/向量索引均不可用"))
         else:
-            why = []
-            if not no_model_text:
-                why.append(f"回复不是模板：{reply[:40]!r}")
-            if not kind_ok:
-                why.append(f"期望 {'/'.join(sorted(want_set))}，实际 {tool}")
-            if d.get("executed"):
-                why.append(f"executed={d.get('executed')}，不该执行")
-            failures.append((msg, "对话型：" + "；".join(why)))
-        print(f"  {msg[:18]:<20}{'/'.join(sorted(want_set)):<10}{str(tool):<12}{'✅' if good else '❌'}")
+            runnable.append(case)
 
+    auto_n = sum(1 for c in runnable if not c.manual)
+    manual_n = len(runnable) - auto_n
+    sim = SimModel(use_embedding=not args.no_embed)
+
+    print("=" * 62)
+    print("NLPilot Agent 评测")
+    print(f"测试集  {args.set}（{_SET_LABELS[args.set]}）")
+    print(f"模式  {info['mode']}    链路  "
+          f"{'多步循环' if info['loop_ready'] else '单步'}")
+    print(f"用例  {len(runnable)} 条（自动 {auto_n} · 人工 {manual_n}"
+          + (f" · 跳过 {len(skipped)}" if skipped else "") + "）")
+    print(f"相似度  "
+          f"{args.sim_threshold if args.sim_threshold is not None else 0.68:.2f}"
+          f"（{'字面兜底' if args.no_embed else 'bge-m3 向量，不可用自动降级'}）")
+    if args.live:
+        print("⚠️  --live：写操作会真实落库！")
+    print("=" * 62)
     print()
-    print("=" * 96)
-    print("结果")
-    print("=" * 96)
-    acc_t = tool_ok / total
-    print(f"  工具选择      {tool_ok}/{total} = {acc_t*100:.0f}%")
-    if param_checked:
-        print(f"  参数正确      {param_ok}/{param_checked} = {param_ok/param_checked*100:.0f}%")
-    if result_checked:
-        print(f"  结果符合预期  {result_ok}/{result_checked} = {result_ok/result_checked*100:.0f}%")
-    if multi_total:
-        print(f"  多步任务      {multi_ok}/{multi_total}")
-    print(f"  对话型        {dialog_ok}/{len(DIALOG_CASES)}  （回复全部来自模板）")
-    print(f"  平均耗时      {t_all/total:.2f}s / 次")
-    if not LIVE:
-        print(f"  （dry-run 拦截了 {len(calls)} 次写操作：{sorted({c[0] for c in calls})}）")
 
-    if failures:
-        print("\n  失败明细：")
-        for msg, why in failures:
-            print(f"    · {msg} —— {why}")
-
-    acc_p = (param_ok / param_checked) if param_checked else 1.0
-    passed = acc_t >= MIN_TOOL_ACCURACY and acc_p >= MIN_PARAM_ACCURACY
-    if multi_total:
-        passed = passed and multi_ok == multi_total
-    passed = passed and dialog_ok == len(DIALOG_CASES)
-    print()
-    print(f"  判定：{'✅ 通过' if passed else '❌ 未达基线'}"
-          f"（工具 ≥{MIN_TOOL_ACCURACY*100:.0f}%，参数 ≥{MIN_PARAM_ACCURACY*100:.0f}%"
-          f"{'，多步全对' if multi_total else ''}，对话全走模板）")
-
-    # 清理临时会话（评测不该在业务库里留垃圾）
+    records: list[Record] = []
+    total = len(runnable)
     try:
-        conversation_dao.delete(tmp_conv)
-        print(f"  （已删除临时会话 #{tmp_conv}）")
-    except Exception as e:
-        print(f"  ⚠️ 临时会话 #{tmp_conv} 清理失败：{e}")
+        for idx, case in enumerate(runnable, 1):
+            sample, turn_samples = runner.ask_case(case)
+            if sample.error and _is_infra_error(sample.error):
+                # 环境错误不算模型错题：单独标记、从准确度里剔除
+                verdict = Verdict("error", [Check("环境", False, sample.error)],
+                                  [f"环境错误：{sample.error}"])
+            else:
+                try:
+                    verdict = judge(case, sample, sim, args.sim_threshold)
+                except Exception as exc:  # 判定器自身异常也不能吞掉用例
+                    verdict = Verdict("fail", [Check("判定", False, str(exc))],
+                                      [f"判定器异常：{exc}"])
+
+            record = Record(case, sample, verdict, status=verdict.status,
+                            history=turn_samples[:-1])
+            records.append(record)
+            if verdict.status == "pass":
+                render_pass(record, idx, total)
+            elif verdict.status == "fail":
+                render_fail(record, idx, total, args.verbose)
+            elif verdict.status == "error":
+                render_error(record, idx, total)
+            else:
+                render_pending(record, idx, total)
+    except KeyboardInterrupt:
+        print("\n[中断] 已停止，保留已完成的结果")
+    finally:
+        runner.close()
+
+    # ---------------- 人工复核 ----------------
+    pending = [r for r in records if r.status == "manual"]
+    review = args.review if args.review is not None else sys.stdin.isatty()
+    if pending and review:
+        render_review_intro(len(pending))
+        for k, rec in enumerate(list(pending), 1):
+            render_manual_block(rec, k, len(pending))
+            try:
+                ans = input("   判定 [y/n/s/q]：").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n  （复核中断，剩余记为待人工）")
+                break
+            if ans in ("y", "yes", "是", "对", "1"):
+                rec.status = "manual_pass"
+            elif ans in ("n", "no", "错", "不对", "不是", "0"):
+                rec.status = "manual_fail"
+                try:
+                    rec.note = input("   备注（可空）：").strip()
+                except (EOFError, KeyboardInterrupt):
+                    rec.note = ""
+            elif ans in ("q", "quit", "退出"):
+                break
+        left = sum(1 for r in records if r.status == "manual")
+        if left:
+            print(f"\n  还有 {left} 条待人工（结束后写入待复核队列）")
+
+    # ---------------- 汇总 ----------------
+    elapsed = time.time() - started
+    passed, meta = render_summary(records, elapsed, runner.dry_calls, args.baseline)
+    meta.update({
+        "set": args.set,
+        "mode": info["mode"],
+        "loop": info["loop_ready"],
+        "kb": info["kb_ready"],
+        "rag": info["rag_ready"],
+        "skipped": [{"id": c.id, "why": why} for c, why in skipped],
+        "dry_calls": len(runner.dry_calls),
+    })
+
+    # ---------------- 落盘 ----------------
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    failed_path = os.path.join(tests_dir, "eval_failures.jsonl")
+    try:
+        n = save_failures(records, failed_path)
+        if n:
+            print(f"失败详情已追加：{failed_path}")
+    except Exception as exc:
+        print(f"⚠️ 写失败日志出错：{exc}")
+
+    left = [r for r in records if r.status == "manual"]
+    if left:
+        queue_path = os.path.join(tests_dir, "eval_manual_queue.jsonl")
+        try:
+            n = queue_manual(records, queue_path)
+            if n:
+                print(f"待人工 {n} 条已写入：{queue_path}")
+        except Exception as exc:
+            print(f"⚠️ 写待复核队列出错：{exc}")
+
+    if args.json:
+        path = args.json if os.path.isabs(args.json) else os.path.join(os.getcwd(), args.json)
+        try:
+            save_json(records, path, meta)
+            print(f"完整报告：{path}")
+        except Exception as exc:
+            print(f"⚠️ 写 JSON 报告出错：{exc}")
 
     return 0 if passed else 1
 

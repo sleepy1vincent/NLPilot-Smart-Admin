@@ -112,6 +112,12 @@ export class ApiService {
     return this.http.delete<ApiResponse<any>>(`${this.base}/conversations/${id}`);
   }
 
+  /** 系统日志：补历史（实时走 EventSource） */
+  getLogs(after = 0, limit = 200): Observable<ApiResponse<any>> {
+    const params = new HttpParams().set('after', after).set('limit', limit);
+    return this.http.get<ApiResponse<any>>(`${this.base}/logs`, { params });
+  }
+
   getSales(name?: string, days?: number): Observable<ApiResponse<any[]>> {
     let params = new HttpParams();
     if (name) params = params.set('name', name);

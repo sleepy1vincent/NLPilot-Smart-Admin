@@ -26,6 +26,14 @@ interface LogEntry {
   detail?: string;
 }
 
+interface SysLog {
+  seq: number;
+  ts: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  src: string;
+  text: string;
+}
+
 interface ConvItem {
   id: number;
   title: string;
@@ -53,6 +61,7 @@ export class Chat implements OnInit, OnDestroy {
   // 左侧控制台
   products: Product[] = [];
   productTotal = 0;
+  timing: any = null;
   stats = { total: 0, stock: 0, low: 0, categories: 0 };
   private hot = new Set<string>();
   private hotTimer: any;
@@ -62,6 +71,14 @@ export class Chat implements OnInit, OnDestroy {
   private abort?: AbortController;
   private reqId = '';
   expanded = new Set<number>();
+
+  // 系统日志（后端 print 流）
+  sysLogs: SysLog[] = [];
+  logOpen = false;
+  logPaused = false;
+  private logSrc?: EventSource;
+  private logPending: SysLog[] = [];
+  private logLastSeq = 0;
 
   @ViewChild('scroller') scroller?: ElementRef<HTMLElement>;
 
@@ -81,6 +98,7 @@ export class Chat implements OnInit, OnDestroy {
     this.refreshConversations();
     this.loadProducts();
     this._checkAsr();
+    this._initSyslog();
     this._tick();
     this.timer = setInterval(() => this._tick(), 1000);
   }
@@ -90,6 +108,7 @@ export class Chat implements OnInit, OnDestroy {
     if (this.hotTimer) clearTimeout(this.hotTimer);
     if (this.micTimer) clearInterval(this.micTimer);
     this.voice.cancel();
+    this.logSrc?.close();
   }
 
   private _tick(): void {
@@ -286,6 +305,7 @@ export class Chat implements OnInit, OnDestroy {
     this.conversationId = null;
     this.messages = [];
     this.logs = [];
+    this.timing = null;
     this.userInput = '';
     this.showConvs = false;
     this.cdr.detectChanges();
@@ -392,6 +412,7 @@ export class Chat implements OnInit, OnDestroy {
   private _handleResponse(res: any, stepsShown = false): void {
     this.chatSub = undefined;
     const data = res?.data ?? {};
+    if (data.timing) this.timing = data.timing;
     const result = data.result ?? {};
     const isNew = this.conversationId === null;
     if (data.conversation_id) this.conversationId = data.conversation_id;
@@ -485,6 +506,83 @@ export class Chat implements OnInit, OnDestroy {
     this._scrollToEnd();
   }
 
+  timingText(): string {
+    const t = this.timing;
+    if (!t) return '';
+    const f = (ms: number) => (ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : Math.round(ms) + 'ms');
+    return '总 ' + f(t.total_ms || 0) + ' · LLM ' + f(t.llm_ms || 0) +
+           ' · 工具 ' + f(t.tool_ms || 0) + ' · RAG ' + f(t.rag_ms || 0);
+  }
+
+  // -------------------------------- 系统日志
+
+  toggleSyslog(): void {
+    this.logOpen = !this.logOpen;
+    if (this.logOpen) this._scrollSyslog();
+    this.cdr.detectChanges();
+  }
+
+  clearSyslog(): void {
+    this.sysLogs = [];
+    this.logPending = [];
+    this.cdr.detectChanges();
+  }
+
+  toggleSyslogPause(): void {
+    this.logPaused = !this.logPaused;
+    if (!this.logPaused && this.logPending.length) {
+      this.sysLogs = [...this.sysLogs, ...this.logPending].slice(-500);
+      this.logPending = [];
+      this._scrollSyslog();
+    }
+    this.cdr.detectChanges();
+  }
+
+  private _initSyslog(): void {
+    this.api.getLogs(0, 200).subscribe({
+      next: (res) => {
+        const items: SysLog[] = res?.data?.items ?? [];
+        this.sysLogs = items.slice(-200);
+        this.logLastSeq = res?.data?.last_seq ?? (items.length ? items[items.length - 1].seq : 0);
+        this._connectSyslog();
+      },
+      error: () => this._connectSyslog(),
+    });
+  }
+
+  private _connectSyslog(): void {
+    if (this.logSrc) this.logSrc.close();
+    try {
+      const es = new EventSource('/api/logs/stream');
+      es.addEventListener('log', (ev: MessageEvent) => {
+        try {
+          this._pushSyslog(JSON.parse(ev.data) as SysLog);
+        } catch { /* 忽略半截事件 */ }
+      });
+      this.logSrc = es;
+    } catch { /* 不支持 EventSource 时静默 */ }
+  }
+
+  private _pushSyslog(ev: SysLog): void {
+    if (!ev || ev.seq <= this.logLastSeq) return;
+    this.logLastSeq = ev.seq;
+    if (this.logPaused) {
+      this.logPending.push(ev);
+      if (this.logPending.length > 500) this.logPending.shift();
+      return;
+    }
+    this.sysLogs.push(ev);
+    if (this.sysLogs.length > 500) this.sysLogs.shift();
+    if (this.logOpen) this._scrollSyslog();
+    this.cdr.detectChanges();
+  }
+
+  private _scrollSyslog(): void {
+    setTimeout(() => {
+      const el = document.querySelector('.syslog-body') as HTMLElement | null;
+      if (el) el.scrollTop = el.scrollHeight;
+    }, 0);
+  }
   private _log(level: LogEntry['level'], text: string, detail?: string): void {
     this._logAt(this._hm(new Date()), level, text, detail);
   }

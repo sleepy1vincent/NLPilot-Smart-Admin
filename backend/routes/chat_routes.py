@@ -42,22 +42,44 @@ import queue
 import threading
 import time
 import uuid
+from typing import Any, cast
 
 from flask import Blueprint, request, Response
 
 from config import Config
-from services import agent_service, rag_services, cancel_service
+from services import agent_service, rag_services, cancel_service, timing
 from response import success, error
 from dao import product_dao, conversation_dao
 
 bp = Blueprint("chat", __name__, url_prefix="/api")
 
 
+def _resolve_conv_id(value):
+    """None / 空串 → 新建会话；其余转 int（非法抛 ValueError）。"""
+    if value is None or value == "":
+        return conversation_dao.create()
+    return int(cast(Any, value))
+
+
+def _audit_numbers(msg, payload, hits):
+    """回答里的数字必须能在工具结果 / 注入资料 / 用户原话里找到——只告警，不拦截。"""
+    from services import checks
+    bad = checks.unverified(payload.get("reply") or "",
+                            [payload.get("steps") or [], hits or [], msg])
+    payload["unverified_numbers"] = bad
+    if bad:
+        print(f"[audit] 回答里的数字没有出处：{bad}")
+
+
 def _finalize(conv_id, msg, payload):
     """落库并返回要展示的回复（/chat 与 /chat/stream 共用）。"""
-    shown = payload.get("reply") or payload["result"].get("message") or ""
+    result = payload.get("result") or {}
+    shown = payload.get("reply") or ""
     if not shown and payload.get("executed"):
-        shown = "（已执行）"
+        if result.get("internal"):
+            shown = "已查到资料，但这次没有生成总结。可以再问一次，或查看右侧「实际操作」里的资料。"
+        else:
+            shown = result.get("message") or "已完成，但没有生成总结。"
     try:
         conversation_dao.add_message(conv_id, "user", msg)
         if shown:
@@ -73,25 +95,38 @@ def _finalize(conv_id, msg, payload):
 def chat():
     body = request.get_json(silent=True) or {}
     msg = (body.get("message") or "").strip()
-    conv_id = body.get("conversation_id")
     if not msg:
         return error("message 不能为空", code=400)
 
     try:
-        conv_id = int(conv_id) if conv_id else conversation_dao.create()
+        conv_id = _resolve_conv_id(body.get("conversation_id"))
     except (TypeError, ValueError):
         return error("conversation_id 不合法", code=400)
     #获取历史
-    history = conversation_dao.history(conv_id, turns=6)
+    history = conversation_dao.history(conv_id, turns=Config.CHAT_HISTORY_TURNS)
+
+    # 预检索：命中资料就注入上下文，仍然走同一条工具循环
+    hits = []
+    if Config.KB_ROUTE:
+        from services import router as kb_router
+        _, hits = kb_router.route(msg)
+
+    t0 = time.perf_counter()
+    timing.start()
     request_id = (body.get("request_id") or "").strip() or uuid.uuid4().hex
     cancel_ev = cancel_service.begin(request_id)
     try:
         if Config.CHAT_LOOP:
-            payload = agent_service.run_loop(msg, history, cancel=cancel_ev)
+            payload = agent_service.run_loop(msg, history, cancel=cancel_ev, kb_hits=hits)
         else:
             payload = agent_service.run_once(msg, history, cancel=cancel_ev)
     finally:
         cancel_service.finish(request_id)
+    payload["timing"] = {**timing.snapshot(),
+                         "total_ms": round((time.perf_counter() - t0) * 1000, 1)}
+    timing.record({**payload["timing"], "steps": len(payload.get("steps") or [])})
+    print(f"[timing] total={payload['timing']['total_ms']}ms llm={payload['timing'].get('llm_ms', 0)}ms tool={payload['timing'].get('tool_ms', 0)}ms rag={payload['timing'].get('rag_ms', 0)}ms steps={len(payload.get('steps') or [])}")
+    _audit_numbers(msg, payload, hits)
     shown = _finalize(conv_id, msg, payload)
     payload["request_id"] = request_id
     return success(data=payload, message=shown or "（无回复）")
@@ -104,32 +139,44 @@ def chat_stream():
     """SSE 版本：每执行一步就推一个 event，前端边收边渲染。"""
     body = request.get_json(silent=True) or {}
     msg = (body.get("message") or "").strip()
-    conv_id = body.get("conversation_id")
     if not msg:
         return error("message 不能为空", code=400)
     try:
-        conv_id = int(conv_id) if conv_id else conversation_dao.create()
+        conv_id = _resolve_conv_id(body.get("conversation_id"))
     except (TypeError, ValueError):
         return error("conversation_id 不合法", code=400)
 
     request_id = (body.get("request_id") or "").strip() or uuid.uuid4().hex
-    history = conversation_dao.history(conv_id, turns=6)
+    history = conversation_dao.history(conv_id, turns=Config.CHAT_HISTORY_TURNS)
     q = queue.Queue()
     cancel_ev = cancel_service.begin(request_id)
     t0 = time.time()
 
     def worker():
         try:
+            timing.start()
+            t0w = time.perf_counter()
+
             def on_step(entry):
                 ev = dict(entry)
                 ev["at"] = time.strftime("%H:%M:%S")
                 ev["elapsed_ms"] = int((time.time() - t0) * 1000)
                 q.put(("step", ev))
 
+            hits = []
+            if Config.KB_ROUTE:
+                from services import router as kb_router
+                _, hits = kb_router.route(msg)
             if Config.CHAT_LOOP:
-                payload = agent_service.run_loop(msg, history, cancel=cancel_ev, on_step=on_step)
+                payload = agent_service.run_loop(msg, history, cancel=cancel_ev,
+                                                 on_step=on_step, kb_hits=hits)
             else:
                 payload = agent_service.run_once(msg, history, cancel=cancel_ev, on_step=on_step)
+            payload["timing"] = {**timing.snapshot(),
+                                 "total_ms": round((time.perf_counter() - t0w) * 1000, 1)}
+            timing.record({**payload["timing"], "steps": len(payload.get("steps") or [])})
+            print(f"[timing] total={payload['timing']['total_ms']}ms llm={payload['timing'].get('llm_ms', 0)}ms tool={payload['timing'].get('tool_ms', 0)}ms rag={payload['timing'].get('rag_ms', 0)}ms steps={len(payload.get('steps') or [])}")
+            _audit_numbers(msg, payload, hits)
             payload["request_id"] = request_id
             shown = _finalize(conv_id, msg, payload)
             payload["reply"] = payload.get("reply") or shown
@@ -159,6 +206,16 @@ def chat_stream():
     resp.headers["X-Accel-Buffering"] = "no"
     resp.headers["Connection"] = "keep-alive"
     return resp
+
+@bp.route("/metrics", methods=["GET"])
+def metrics():
+    """最近 N 次请求的耗时聚合（只读）。"""
+    try:
+        limit = int(request.args.get("limit", 20))
+    except (TypeError, ValueError):
+        return error("limit 必须是整数", code=400)
+    return success(data=timing.summary(limit))
+
 
 @bp.route("/chat/cancel", methods=["POST"])
 def cancel_chat():
@@ -191,9 +248,6 @@ def delete_conversation(conv_id):
         return error("会话不存在", code=404)
     return success(data={"affected": rows}, message="已删除对话")
 
-    message = payload.get("reply") or payload["result"].get("message", "")
-    return success(data=payload, message=message)
-
 
 @bp.route("/chat/confirm", methods=["POST"])
 def chat_confirm():
@@ -205,8 +259,10 @@ def chat_confirm():
 
     def _log_confirm(msg: str, tool: str, payload: dict) -> None:
         """确认类写操作也要进动作日志（否则历史回放少了真正改数据的那一步）。"""
+        cid = None
         try:
-            cid = int(conv_id) if conv_id is not None else None
+            if conv_id is not None and conv_id != "":
+                cid = int(cast(Any, conv_id))
         except (TypeError, ValueError):
             cid = None
         if not cid:
@@ -216,8 +272,8 @@ def chat_confirm():
                 {"step": 0, "tool": tool, "args": payload,
                  "ok": True, "result": {"ok": True, "message": msg}},
             ])
-        except Exception as e:
-            print(f"[会话] 确认动作日志写入失败 conv={cid}: {e}")
+        except Exception as exc:
+            print(f"[会话] 确认动作日志写入失败 conv={cid}: {exc}")
 
     if not action or not target:
         return error("缺少 action 或 target", code=400)

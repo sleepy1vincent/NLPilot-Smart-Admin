@@ -10,6 +10,7 @@
       <button class="tab active">对话</button>
       <button class="tab" (click)="newChat()">新对话</button>
       <button class="tab" (click)="toggleConvs()">历史 {{ conversations.length }}</button>
+      <button class="tab" (click)="toggleSyslog()">系统日志</button>
     </nav>
 
     <div class="status">
@@ -152,7 +153,11 @@
       <section class="pane ops-pane">
         <div class="pane-head">
           <h3>实际操作</h3>
-          <span class="hint">工具 · 参数 · 结果</span>
+          @if (timing) {
+            <span class="hint">{{ timingText() }}</span>
+          } @else {
+            <span class="hint">工具 · 参数 · 结果</span>
+          }
         </div>
         <div class="log-body">
           @for (l of logs; track $index) {
@@ -177,4 +182,29 @@
       </section>
     </aside>
   </main>
+
+  @if (logOpen) {
+    <aside class="syslog">
+      <div class="syslog-head">
+        <h3>系统日志</h3>
+        <span class="hint">{{ sysLogs.length }} 条{{ logPaused ? ' · 已暂停' : '' }}</span>
+        <button class="syslog-btn" (click)="toggleSyslogPause()">{{ logPaused ? '继续' : '暂停' }}</button>
+        <button class="syslog-btn" (click)="clearSyslog()">清空</button>
+        <button class="syslog-btn close" (click)="toggleSyslog()">×</button>
+      </div>
+      <div class="syslog-body">
+        @for (l of sysLogs; track l.seq) {
+          <div class="syslog-line" [class.warn]="l.level === 'WARN'" [class.err]="l.level === 'ERROR'">
+            <span class="lt">{{ l.ts }}</span>
+            <span class="ll">{{ l.level }}</span>
+            <span class="ls">{{ l.src }}</span>
+            <span class="lm">{{ l.text }}</span>
+          </div>
+        }
+        @if (!sysLogs.length) {
+          <div class="syslog-empty">暂无日志</div>
+        }
+      </div>
+    </aside>
+  }
 </div>

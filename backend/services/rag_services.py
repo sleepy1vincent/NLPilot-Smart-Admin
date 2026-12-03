@@ -1,7 +1,10 @@
 import hashlib
 import os
+import time
 
 import ollama
+
+from services import timing
 import chromadb
 
 _client=None
@@ -23,7 +26,10 @@ def _doc(p:dict)->str:
     parts=[p.get("name"),p.get("category"),tags,p.get("description")]
     return  " ".join(str(x).strip() for x in parts if x and str(x).strip())
 def _embed(text:str):
-    return ollama.embeddings(model="bge-m3",prompt=text)["embedding"]
+    _t0 = time.perf_counter()
+    vec = ollama.embeddings(model="bge-m3", prompt=text, keep_alive="30m")["embedding"]
+    timing.add("rag_ms", (time.perf_counter() - _t0) * 1000)
+    return vec
 def _hash(doc:str)->str:
     return hashlib.sha1(doc.encode("utf-8")).hexdigest()[:16]
 

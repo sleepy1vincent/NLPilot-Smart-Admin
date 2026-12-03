@@ -1,56 +1,10 @@
 """工具层：13 个可被模型调用的函数。这是"能改变世界"的唯一入口。
-
-返回协议（所有工具统一）
-========================
-公共字段（每个工具都有）
-    {
-      "ok":      bool,    这次调用成不成功
-      "message": str,     给用户看的一句话
-    }
-
-按工具类型追加的字段
-    ┌ 查询类 query_products / query_sales / sales_report / query_purchases
-    │   "count": int        结果条数
-    │   "data":  list       结果明细
-    │   "is_rag": bool      结果是否来自向量检索（True 表示不是 SQL 查到的）
-    │
-    ├ 推荐类 recommend_products
-    │   "data": [{..., "reason": "推荐理由"}]
-    │
-    ├ 变更类（真实写库）create_product / update_product / record_sale / record_purchase
-    │   "affected":    int   影响行数（0 表示"值没变"，**不算成功变更**）
-    │   "id":          int   新增商品的 id
-    │   "sale_id":     int   销售记录 id
-    │   "purchase_id": int   进货记录 id
-    │   "new_stock":   int   变更后的库存
-    │
-    ├ 提案类（**不写库**，等前端二次确认）delete_product / apply_discount
-    │   "need_confirm": True
-    │   "action":       "delete" | "discount"
-    │   "target":       商品名
-    │
-    └ 对话类 clarify / refuse（不碰数据库，文本由 reply_templates 渲染）
-        "kind":   "clarify" | "refuse"
-        "field":  str       仅 clarify：name/quantity/price/stock/target/which_one
-        "reason": str       仅 refuse：chat/policy/unknown_goods/out_of_scope
-        "candidates": str   仅 clarify 的 which_one：候选商品名，逗号分隔
-
-失败（任何工具都可能）
-    {"ok": False, "message": "原因", "hint": "...可选，告诉模型怎么改"}
-    {"ok": False, "message": "...", "candidates": [...]}   商品名对不上时给候选
-
-硬规则
-------
-  · 副作用只能在这里发生（agent 层不直接碰 DAO）
-  · 写操作必须走事务；扣库存前先 SELECT ... FOR UPDATE 加行锁（事务由 Python 管，锁在 SQL 里）
-  · affected == 0 一律不算成功（不能用"没变化"冒充"已修改"）
-  · 每个工具自成闭环：参数校验、事务、错误信息都写在函数内部，不依赖调用方
 """
 import re
 
 from db import Transaction
 from dao import product_dao, purchases_dao, sales_dao
-from services import rag_services, enrich_services
+from services import rag_services, enrich_services, kb_service
 
 DISTANCE_THRESHOLD = 0.537
 
@@ -285,9 +239,10 @@ def recommend_products(occasion: str | None = None, budget: float | None = None,
 
         # 给了用途却拿不到任何语义候选 → 如实报错，绝不退回全量凑数
         if not dist:
-            return {"ok": False, "count": 0, "data": [], "is_rag": False,
+            return {"ok": True, "count": 0, "data": [], "is_rag": False,
                     "message": "语义检索暂时不可用，没法按用途推荐。"
-                               "可以先用「有哪些商品」看看库存。"}
+                               "可以先用「有哪些商品」看看库存。",
+                    "hint": "这不是参数错误：直接告诉用户暂时推荐不了，不要改用全量或其他条件凑数。"}
     else:
         # 没给用途（例如只说"500 以内有什么"）→ 才允许在全部商品里按预算挑
         rows = product_dao.query_products()
@@ -297,16 +252,18 @@ def recommend_products(occasion: str | None = None, budget: float | None = None,
         # 若让幽灵参与，它会以极小的距离主导阈值，真实商品全被判"太远"。
         real = {r["id"]: dist[r["id"]] for r in rows if r.get("id") in dist}
         if not real:
-            return {"ok": False, "count": 0, "data": [], "is_rag": True,
-                    "message": f"库里的商品和「{occasion}」都对不上"}
+            return {"ok": True, "count": 0, "data": [], "is_rag": True,
+                    "message": f"库里的商品和「{occasion}」都对不上",
+                    "hint": "确实没有匹配：直接说没有，不要推荐其他商品代替。"}
 
         # 锚点 = 最接近的真实商品（**不看预算**）。
         # 若用"买得起的里面最好的"当锚，标准会被悄悄放松，
         # 把明显更不相关的商品也当成"符合"。
         anchor = min(real.values())
         if anchor > RECOMMEND_MAX_DISTANCE:
-            return {"ok": False, "count": 0, "data": [], "is_rag": True,
-                    "message": f"库里没有适合「{occasion}」的商品（最接近的也差得远）"}
+            return {"ok": True, "count": 0, "data": [], "is_rag": True,
+                    "message": f"库里没有适合「{occasion}」的商品（最接近的也差得远）",
+                    "hint": "最接近的也差得远：直接说没有，不要推荐其他商品代替。"}
 
         # 第一遍：相关性——只留和最优差不多近的
         cutoff = anchor + RECOMMEND_MARGIN
@@ -321,15 +278,17 @@ def recommend_products(occasion: str | None = None, budget: float | None = None,
 
     if not rows:
         if occasion and dist:
-            return {"ok": False, "count": 0, "data": [], "is_rag": True,
-                    "message": f"有和「{occasion}」很接近的商品，但都不符合当前的预算或库存条件"}
+            return {"ok": True, "count": 0, "data": [], "is_rag": True,
+                    "message": f"有和「{occasion}」很接近的商品，但都不符合当前的预算或库存条件",
+                    "hint": "可以建议用户放宽预算；不要拿别的商品顶替。"}
         cond = []
         if occasion:
             cond.append(f"用途「{occasion}」")
         if budget is not None:
             cond.append(f"预算 {budget:g} 元")
-        return {"ok": False, "count": 0, "data": [], "is_rag": bool(dist),
-                "message": "没有找到符合条件的商品（" + "、".join(cond or ["当前条件"]) + "）"}
+        return {"ok": True, "count": 0, "data": [], "is_rag": bool(dist),
+                "message": "没有找到符合条件的商品（" + "、".join(cond or ["当前条件"]) + "）",
+                "hint": "确实没有匹配：直接说没有，不要换筛选条件硬凑。"}
 
     shown = occasion if len(occasion) <= 12 else occasion[:12] + "…"
     if occasion and dist:
@@ -625,9 +584,10 @@ def sales_report(name: str = None, days: int = 7) -> dict:
         "data": rows[:20],       # 最多 20 条明细
         "message": (
             f"最近 {days} 天卖出 {total_qty} 件、{len(rows)} 笔订单，"
-            f"共 ¥{round(total_amount, 2)}。"
-            f"（这是销量，不含库存；查库存请用 query_products）"
+            f"共 ¥{round(total_amount, 2)}（销量，不含库存）"
         ),
+        # 给模型：本工具不含库存，用户若还问库存要再查一次（用户看不到）
+        "hint": "本工具只返回销量；用户若还问库存/还剩多少，需要再调用 query_products。",
     }
 # =========== purchases ===========
 def record_purchase(product_name: str, quantity: int, unit_price: float = None) -> dict:
@@ -714,7 +674,27 @@ def query_purchases(name: str = None, days: int = None) -> dict:
         "data": rows,
         "message": f"共 {len(rows)} 条进货记录",
     }
-# ========== 对话型工具（不碰数据库，只表达"我需要什么"）=========
+# ============ 知识库 ============
+def search_knowledge(query: str) -> dict:
+    """查店铺运营知识库（定价 / 补货 / 促销 / 退货 / 品类经验）。
+
+    优先级最低：先用数据工具；确实需要运营做法/政策、且数据工具答不了时才用。
+    不要用于商品查询（价格/库存/销量）或闲聊。
+    使用场景：用户问“怎么定价”“补多少货”“促销怎么设计”“退货政策”
+    “送什么礼品”，而不是查某个商品的价格、库存、销量时使用。
+
+    Args:
+      query: 检索关键词或短句，例如“清库存 定价”“补货 公式”“退货 政策”。
+    """
+    hits = kb_service.search(query or "", k=3)
+    if not hits:
+        return {"ok": False, "message": "知识库里没有相关内容",
+                "hint": "换个关键词，或直接说明知识库暂无"}
+    return {"ok": True, "count": len(hits), "data": hits,
+            "message": "", "internal": True,
+            "usage": "结合用户给的商品/库存/目标给结论；禁止原文复述；引用标注《文件 · 小节》；不相关就换关键词再查"}
+
+# ========== 对话型工具（不碰数据库，只表达「我需要什么」）=========
 # 这两个工具的存在意义：让模型**用结构化参数**表达反问/拒绝，
 # 而不是自由生成一句话。文本由 services/reply_templates.py 渲染。
 def clarify(slots: str, candidates: str = "") -> dict:
@@ -759,6 +739,8 @@ TOOL_FUNCTIONS = {
     # 进货
     "record_purchase": record_purchase,
     "query_purchases": query_purchases,
+    # 知识库（只读）
+    "search_knowledge": search_knowledge,
     # 对话（不写库）
     "clarify": clarify,
     "refuse": refuse,

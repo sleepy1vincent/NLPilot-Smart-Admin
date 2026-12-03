@@ -13,11 +13,13 @@
 """
 import json
 import re
+import time
 
 import ollama
 
 from config import Config
 from prompts.system_prompt import SYSTEM_PROMPT
+from services import timing
 from services.tools import TOOLS_FOR_AI, TOOL_FUNCTIONS
 #补充内容，防止多次无用功
 _NUDGE = "（业务操作和查询必须调用工具；只有纯闲聊才直接回答）"
@@ -48,6 +50,7 @@ def _nudged(messages: list) -> list:
                 m["content"] = text + _NUDGE
             break
     return out
+
 #防止模型泄露too_call
 def _is_tool_leak(content: str) -> bool:
     if not content:
@@ -128,11 +131,12 @@ def _recover_tool_call(content: str):
     return {"name": name, "args": args if isinstance(args, dict) else {}}
 
 
-def _resp(kind: str, tool=None, args=None, message="", ok=True, recovered=False) -> dict:
-    """统一返回结构：**永远 6 个字段**，调用方不必猜形状。
+def _resp(kind: str, tool=None, args=None, message="", ok=True, recovered=False,
+          calls=None) -> dict:
+    """统一返回结构：字段固定，调用方不必猜形状。
 
     只允许 kind 取 "tool" / "text" / "error"，其余字段由 kind 决定语义，
-    具体含义见文件头注释。
+    具体含义见文件头注释。calls 是一次响应里的**全部**工具调用（可能多个）。
     """
     return {
         "ok": ok,
@@ -141,9 +145,34 @@ def _resp(kind: str, tool=None, args=None, message="", ok=True, recovered=False)
         "args": args or {},
         "message": message or "",
         "recovered": recovered,
+        "calls": calls or [],
     }
 
 #核心做决策函数
+def summarize(messages: list, cancel=None) -> str:
+    """工具结果回灌后，用一次「不带 tools」的调用收口。
+
+    没有工具可调，模型只能回答；避免重复调工具或返回空文本。
+    """
+    if cancel is not None and cancel.is_set():
+        return ""
+    msgs = list(messages) + [{
+        "role": "user",
+        "content": "（系统）请基于以上工具返回的资料，用中文回答用户：先给结论，再给依据并标注《文件 · 小节》；"
+                   "不超过 6 行，不要复述原文，不要编造资料里没有的数字。",
+    }]
+    try:
+        resp = ollama.chat(model=Config.OLLAMA_MODEL, messages=msgs,
+                           options={"temperature": 0, "seed": 42,
+                                    "num_ctx": Config.OLLAMA_NUM_CTX},
+                           keep_alive="30m")
+        timing.add("prompt_tokens", float(resp.get("prompt_eval_count") or 0))
+        timing.add("eval_tokens", float(resp.get("eval_count") or 0))
+        return (resp["message"].get("content") or "").strip()
+    except Exception as e:
+        print(f"[summarize] 收口失败: {e}")
+        return ""
+
 def recognize(user_input, history: list = None, max_retries: int = 3,
               retry_text: bool = False, cancel=None) -> dict:
     """让模型做一次决策。
@@ -174,26 +203,33 @@ def recognize(user_input, history: list = None, max_retries: int = 3,
             return _resp("error", message="已停止本次操作。", ok=False)
         messages = base if attempt == 0 else _nudged(base)
         try:
+            _llm_t0 = time.perf_counter()
             resp = ollama.chat(
                 model=Config.OLLAMA_MODEL,
                 messages=messages,
                 tools=TOOLS_FOR_AI,
-                options={"temperature": 0, "seed": 42 + attempt},
+                options={"temperature": 0, "seed": 42 + attempt,
+                         "num_ctx": Config.OLLAMA_NUM_CTX},
+                keep_alive="30m",
             )
+            timing.add("llm_ms", (time.perf_counter() - _llm_t0) * 1000)
+            timing.add("prompt_tokens", float(resp.get("prompt_eval_count") or 0))
+            timing.add("eval_tokens", float(resp.get("eval_count") or 0))
             if cancel is not None and cancel.is_set():
                 return _resp("error", message="已停止本次操作。", ok=False)
             msg = resp["message"]
             tool_calls = msg.get("tool_calls") or []
-            #防止幻觉
-            if len(tool_calls) > 1:
-                print(f"[recognize] 注意：AI 调了 {len(tool_calls)} 个工具，只用了第一个")
-            #成功呼叫一个工具
+            #成功呼叫工具：一次可以多个，全部交给上层批量执行
             if tool_calls:
                 call = tool_calls[0]
                 tool_name = call["function"]["name"]
                 tool_args = call["function"]["arguments"]
-                print(f"[recognize 第 {attempt + 1} 次] ✅ tool={tool_name} args={tool_args}")
-                return _resp("tool", tool=tool_name, args=tool_args)
+                calls = [{"tool": c["function"]["name"],
+                          "args": c["function"]["arguments"] or {}}
+                         for c in tool_calls]
+                print(f"[recognize 第 {attempt + 1} 次] ✅ tool={tool_name} args={tool_args}"
+                      + (f"（共 {len(calls)} 个）" if len(calls) > 1 else ""))
+                return _resp("tool", tool=tool_name, args=tool_args, calls=calls)
             #记录大模型的内容
             content = msg.get("content") or ""
             print(f"[recognize 第 {attempt + 1} 次] ⚠️ 没调工具，content={content!r}")
@@ -211,8 +247,9 @@ def recognize(user_input, history: list = None, max_retries: int = 3,
             if recovered:
                 print(f"[recognize] ♻️ 从泄漏文本中恢复 tool={recovered['name']} "
                       f"args={recovered['args']}")
-                return _resp("tool", tool=recovered["name"],
-                             args=recovered["args"], recovered=True)
+                return _resp("tool", tool=recovered["name"], args=recovered["args"],
+                             recovered=True,
+                             calls=[{"tool": recovered["name"], "args": recovered["args"]}])
             #产生泄露
             if _is_tool_leak(content):
                 leaked = True

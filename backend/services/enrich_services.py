@@ -32,7 +32,8 @@ def tag(name: str) -> dict:
             messages=[{"role": "system", "content": PROMPT},
                       {"role": "user", "content": f"商品名：{name}"}],
             format="json",
-            options={"temperature": 0},
+            options={"temperature": 0, "num_ctx": Config.OLLAMA_NUM_CTX},
+            keep_alive="30m",
         )
         txt = r["message"]["content"]
         try:

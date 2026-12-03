@@ -15,18 +15,24 @@ from routes.product_routes import bp as product_bp
 from routes.purchases_routes import bp as purchases_bp
 from routes.chat_routes import bp as chat_bp
 from routes.asr_routes import bp as asr_bp
+from routes.log_routes import bp as log_bp
 from routes.sales_routes import bp as sales_bp
 from response import success
 from dao import product_dao
-from services import  rag_services
+from services import logbus, rag_services
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
+
+# 接管 stdout：之后所有 print 都会进前端日志面板（业务代码不用改）
+if Config.LOG_TEE:
+    logbus.install(console=Config.LOG_CONSOLE)
 
 app.register_blueprint(product_bp)
 app.register_blueprint(chat_bp)
 app.register_blueprint(sales_bp)
 app.register_blueprint(purchases_bp)
 app.register_blueprint(asr_bp)
+app.register_blueprint(log_bp)
 
 # 上传音频的上限（聊天 JSON 很小，不受影响）
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
@@ -65,8 +71,22 @@ def _boot_check():
     except Exception as e:
         print(f"[自检] RAG 初始化失败，降级为纯 SQL 模式: {e}")
 
+    # 店铺知识库：与商品库分开建索引（kb_v2），失败不影响商品功能
+    try:
+        from services import kb_service as _kb
+        _n = _kb.index()
+        print(f"[自检] 知识库索引更新 {_n} 块" if _n else "[自检] 知识库已是最新")
+    except Exception as e:
+        print(f"[自检] 知识库索引失败（不影响商品功能）: {e}")
+
 with app.app_context():
     _boot_check()
+
+# 语音模型后台预热（不阻塞启动）
+if Config.ASR_ENABLED:
+    import threading as _th
+    from services import asr_service as _asr
+    _th.Thread(target=_asr.preheat, daemon=True).start()
 
 @app.route("/api/health")
 def health():
